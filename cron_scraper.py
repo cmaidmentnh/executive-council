@@ -8,6 +8,7 @@ scrapes them, and sends email notifications to subscribed users.
 Usage:
     python3 cron_scraper.py          # Check for new meetings
     python3 cron_scraper.py --force   # Re-check even if recently scraped
+    python3 cron_scraper.py --no-notify  # Catch-up run: store everything, email nobody
 """
 
 import json
@@ -73,7 +74,9 @@ def launch_browser(playwright):
     browser = playwright.chromium.launch(
         headless=True,
         channel="chrome",
-        args=['--disable-blink-features=AutomationControlled']
+        args=['--disable-blink-features=AutomationControlled'],
+        # SoS (Akamai) blocks this server's IP since Nov 2026; route through SOS_PROXY when set
+        proxy={"server": os.environ["SOS_PROXY"]} if os.environ.get("SOS_PROXY") else None,
     )
     context = browser.new_context(
         user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
@@ -436,8 +439,35 @@ def download_and_upload_pdfs(meeting_id, meeting_date, meeting_url, conn):
         log.error(f"R2 upload failed for {meeting_date}: {e}")
 
 
+def update_minutes_and_votes():
+    """Download Minutes for recent meetings that lack them, parse, and rebuild vote records."""
+    import subprocess
+    here = Path(__file__).parent
+    py = sys.executable
+    try:
+        before = sqlite3.connect(DB_PATH).execute(
+            "SELECT COUNT(*) FROM meeting_downloads WHERE doc_type='minutes'").fetchone()[0]
+        subprocess.run([py, str(here / "download_minutes.py"), "--recent"], check=True, timeout=600)
+        c = sqlite3.connect(DB_PATH)
+        new = c.execute("""SELECT m.meeting_date FROM meeting_downloads md JOIN meetings m ON m.id = md.meeting_id
+                           WHERE md.doc_type='minutes' AND md.meeting_id NOT IN
+                           (SELECT DISTINCT meeting_id FROM council_actions)""").fetchall()
+        c.close()
+        for (d,) in new:
+            subprocess.run([py, str(here / "parse_minutes.py"), "--date", d], check=True, timeout=600)
+        if new:
+            first = min(d for (d,) in new)
+            subprocess.run([py, str(here / "build_vote_records.py"), "--from", first], check=True, timeout=600)
+            log.info(f"Minutes: parsed {len(new)} new ({', '.join(d for (d,) in new)})")
+        else:
+            log.info("Minutes: nothing new")
+    except Exception as e:
+        log.error(f"Minutes update failed: {e}")
+
+
 def main():
     force = '--force' in sys.argv
+    notify = '--no-notify' not in sys.argv  # use for catch-up runs so subscribers don't get stale alerts
 
     log.info("=" * 60)
     log.info("Executive Council cron scraper starting")
@@ -496,7 +526,7 @@ def main():
 
     # Send notifications for genuinely new meetings
     for meeting_id, meeting in new_meetings_found:
-        if meeting in new_meetings:
+        if meeting in new_meetings and notify:
             summary = build_notification_summary(meeting_id, conn)
             if summary and summary['item_count'] > 0:
                 log.info(f"Sending notifications for {meeting['date']}...")
@@ -512,13 +542,16 @@ def main():
         if m_row:
             download_and_upload_pdfs(meeting_id, m_row['meeting_date'], m_row['url'], conn)
 
-        summary = build_notification_summary(meeting_id, conn)
+        summary = build_notification_summary(meeting_id, conn) if notify else None
         if summary:
             summary['_is_late_update'] = True
             summary['_new_late_count'] = new_count
             log.info(f"Sending late item notifications for meeting {meeting_id} ({new_count} new items)...")
             sent = send_notifications(summary, db_path=DB_PATH)
             log.info(f"Sent {sent} late item notification emails")
+
+    # Minutes post weeks after a meeting: fetch any new ones, parse votes, rebuild vote records
+    update_minutes_and_votes()
 
     conn.close()
     log.info("Cron scraper finished")

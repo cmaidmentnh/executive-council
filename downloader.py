@@ -21,6 +21,7 @@ Usage:
 
 import json
 import re
+import os
 import sqlite3
 import sys
 import time
@@ -148,7 +149,10 @@ def make_date_code(meeting_date):
 
 
 def create_session():
-    return cffi_requests.Session(impersonate='chrome120')
+    s = cffi_requests.Session(impersonate='chrome120')
+    if os.environ.get("SOS_PROXY"):
+        s.proxies = {"http": os.environ["SOS_PROXY"], "https": os.environ["SOS_PROXY"]}
+    return s
 
 
 def download_file(session, url, save_path, retries=2):

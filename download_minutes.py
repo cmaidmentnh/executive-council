@@ -7,7 +7,9 @@ Pattern: media.sos.nh.gov/govcouncil/YYYY/MMDD/GC Minutes MMDDYY.pdf
 Run after or alongside downloader.py — this only grabs Minutes.
 """
 
+import os
 import sqlite3
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -32,8 +34,10 @@ def main():
     conn.commit()
 
     # Get all meetings
-    c.execute("""SELECT id, meeting_date FROM meetings
-                 WHERE scraped_at IS NOT NULL ORDER BY meeting_date DESC""")
+    # --recent: only the last 120 days (the cron path); otherwise every meeting
+    recent = "AND meeting_date >= date('now','-120 days')" if "--recent" in sys.argv else ""
+    c.execute(f"""SELECT id, meeting_date FROM meetings
+                 WHERE scraped_at IS NOT NULL {recent} ORDER BY meeting_date DESC""")
     meetings = c.fetchall()
 
     # Skip ones we already have
@@ -44,6 +48,8 @@ def main():
     print(f"{len(todo)} meetings need Minutes ({len(done)} already done)")
 
     session = cffi_requests.Session(impersonate='chrome120')
+    if os.environ.get("SOS_PROXY"):
+        session.proxies = {"http": os.environ["SOS_PROXY"], "https": os.environ["SOS_PROXY"]}
     downloaded = 0
     failed = 0
 
@@ -73,7 +79,7 @@ def main():
                 try:
                     r = session.get(candidate, timeout=30)
                     last_status = r.status_code
-                    if r.status_code == 200 and len(r.content) > 500:
+                    if r.status_code == 200 and r.content[:4] == b'%PDF':
                         with open(save_path, 'wb') as f:
                             f.write(r.content)
                         fsize = len(r.content)
