@@ -1,226 +1,139 @@
 {% extends "base.html" %}
-{% block title %}{{ dept_name }} — NH Executive Council{% endblock %}
+{% import "_macros.html" as ui %}
+{% set dname = dept_name|dept %}
+{% set dq = dept_name|urlencode %}
+{% block title %}{{ dname }}{% if year %} in {{ year }}{% endif %}: contracts and votes &middot; Granite State G&amp;C Tracker{% endblock %}
+{% block description %}{{ dname }} at the New Hampshire Governor and Executive Council: {{ "{:,}".format(stats['items']) }} agenda items{% if stats.total_value %} worth {{ stats.total_value|currency }}{% endif %}, top vendors and split votes.{% endblock %}
 
-{% block content %}
-
-<!-- Header -->
-<div class="mb-6">
-    <a href="/departments" class="text-xs font-bold text-blue-600 uppercase tracking-wide no-underline hover:underline">&larr; All Departments</a>
-    <h1 class="text-2xl font-extrabold text-slate-900 tracking-tight mt-3">{{ dept_name }}</h1>
-    <div class="flex items-center gap-4 mt-2">
-        <span class="text-sm text-slate-500">{{ "{:,}".format(total) }} item{{ 's' if total != 1 else '' }}{% if year %} in {{ year }}{% endif %}</span>
-        <span class="font-mono text-sm font-bold text-slate-900">{{ total_value|currency }} total value</span>
-    </div>
-</div>
-
-<!-- Year filter -->
-{% if years|length > 1 %}
-<div class="flex items-center gap-2 flex-wrap mb-6">
-    <span class="text-xs text-slate-400 mr-1">Year:</span>
-    <a href="/department/{{ dept_name|urlencode }}" class="btn {% if not year %}btn-primary{% else %}btn-outline{% endif %} btn-sm">All</a>
-    {% for y in years[:8] %}
-    <a href="/department/{{ dept_name|urlencode }}?year={{ y.y }}" class="btn {% if year == y.y %}btn-primary{% else %}btn-outline{% endif %} btn-sm">{{ y.y }}</a>
-    {% endfor %}
-    {% if years|length > 8 %}
-    <form action="/department/{{ dept_name|urlencode }}" method="get" class="inline">
-        <select name="year" onchange="this.form.submit()" class="form-select text-xs py-1">
-            <option value="">More...</option>
-            {% for y in years[8:] %}
-            <option value="{{ y.y }}" {% if year == y.y %}selected{% endif %}>{{ y.y }}</option>
-            {% endfor %}
-        </select>
-    </form>
-    {% endif %}
-</div>
-{% endif %}
-
-<!-- Top Vendors + Item Types side by side -->
-<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8 items-start">
-
-    {% if top_vendors %}
-    <div class="card">
-        <div class="card-header">
-            <span class="card-title">Top Vendors</span>
-        </div>
-        <div class="table-wrap">
-            <table class="data-table">
-                <thead>
-                    <tr>
-                        <th>Vendor</th>
-                        <th class="text-right">Items</th>
-                        <th class="text-right">Total</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for v in top_vendors %}
-                    <tr>
-                        <td><a href="/vendor/{{ v.vendor|urlencode }}">{{ v.vendor }}</a></td>
-                        <td class="text-right font-mono text-sm text-slate-500">{{ v.item_count }}</td>
-                        <td class="text-right font-mono text-sm font-bold text-slate-900">{{ v.total_amount|currency }}</td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-    </div>
-    {% endif %}
-
-    {% if type_breakdown %}
-    <div class="card">
-        <div class="card-header">
-            <span class="card-title">Item Types</span>
-        </div>
-        <div class="table-wrap">
-            <table class="data-table">
-                <thead>
-                    <tr>
-                        <th>Type</th>
-                        <th class="text-right">Count</th>
-                        <th class="text-right">Total Value</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for t in type_breakdown %}
-                    <tr>
-                        <td class="capitalize">{{ t.item_type or 'other' }}</td>
-                        <td class="text-right font-mono text-sm text-slate-500">{{ "{:,}".format(t.cnt) }}</td>
-                        <td class="text-right font-mono text-sm font-bold text-slate-900">{{ t.total|currency }}</td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-    </div>
-    {% endif %}
-</div>
-
-{% if yearly_spending and yearly_spending|length > 1 and not year %}
-<div class="card mb-8">
-    <div class="card-header">
-        <span class="card-title">Spending by Year</span>
-    </div>
-    <div class="card-body" style="height:220px;">
-        <canvas id="deptChart"></canvas>
-    </div>
-</div>
-{% endif %}
-
-<!-- Items table -->
-<div class="card">
-    <div class="card-header">
-        <span class="card-title">Items</span>
-    </div>
-    <div class="table-wrap">
-        <table class="data-table">
-            <thead>
-                <tr>
-                    <th>Date</th>
-                    <th>Item</th>
-                    <th>Description</th>
-                    <th>Vendor</th>
-                    <th class="text-right">Amount</th>
-                    <th class="text-center">Outcome</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for i in items %}
-                <tr class="{% if i.dissenting_votes %}row-contested{% endif %} clickable-row" onclick="window.location='/item/{{ i.id }}'">
-                    <td class="whitespace-nowrap">
-                        <a href="/meeting/{{ i.meeting_id }}" onclick="event.stopPropagation()">{{ i.meeting_date|compact_date }}</a>
-                    </td>
-                    <td>
-                        <a href="/item/{{ i.id }}" class="font-mono text-xs font-bold text-slate-400 no-underline hover:text-blue-600" onclick="event.stopPropagation()">#{{ i.item_number }}{{ i.sub_item or '' }}</a>
-                    </td>
-                    <td style="max-width:350px;" class="text-[13px] truncate">{{ i.description[:200] if i.description else '' }}</td>
-                    <td class="text-xs">{% if i.vendor %}<a href="/vendor/{{ i.vendor|urlencode }}" onclick="event.stopPropagation()">{{ i.vendor[:30] }}</a>{% endif %}</td>
-                    <td class="text-right font-mono text-sm font-bold text-slate-900">{{ i.amount|currency }}</td>
-                    <td class="text-center">
-                        {% if i.outcome %}<span class="badge badge-{{ i.outcome }}">{{ i.outcome }}</span>{% endif %}
-                        {% if i.dissenting_votes %}
-                        <div class="dissent-tag mt-1 justify-center text-[10px]">
-                            <svg class="w-2.5 h-2.5" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clip-rule="evenodd"/></svg>
-                            {{ i.dissenting_votes|clean_dissenters }}
-                        </div>
-                        {% endif %}
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
-</div>
-
-{% if total > per_page %}
-<div class="pagination">
-    {% if page > 1 %}
-    <a href="?year={{ year }}&page={{ page - 1 }}" class="page-btn">&larr; Previous</a>
-    {% endif %}
-    <span class="page-info">Page {{ page }} of {{ (total / per_page)|round(0, 'ceil')|int }}</span>
-    {% if page * per_page < total %}
-    <a href="?year={{ year }}&page={{ page + 1 }}" class="page-btn">Next &rarr;</a>
-    {% endif %}
-</div>
-{% endif %}
-
+{% block hero %}
+{% call ui.phead(dname ~ (" in " ~ year if year else ""), crumbs=[("Departments","/departments"),(dname,None)],
+   lede="Items this department brought to the Governor and Council" ~ (" in " ~ year if year else ", " ~ (stats.first_seen or '')[:4] ~ " to " ~ (stats.last_seen or '')[:4]) ~ ".") %}
+  <div class="phead-stats">
+    <div class="phead-stat"><b>{{ "{:,}".format(stats['items']) }}</b><span>Agenda items</span></div>
+    <div class="phead-stat"><b>{{ stats.total_value|currency if stats.total_value else '&mdash;'|safe }}</b><span>Total value</span></div>
+    <div class="phead-stat"><b>{{ "{:,}".format(stats.vendors) }}</b><span>Vendors</span></div>
+    <div class="phead-stat"><b>{{ "{:,}".format(stats.meetings) }}</b><span>Meetings</span></div>
+    {% if stats.sole %}<div class="phead-stat"><b>{{ "{:,}".format(stats.sole) }}</b><span>Sole source</span></div>{% endif %}
+    {% if split_total %}<div class="phead-stat hot"><b>{{ split_total }}</b><span>Split votes</span></div>{% endif %}
+  </div>
+  <div class="phead-actions">
+    <a class="btn btn-light btn-sm" href="/items?dept={{ dq }}{{ '&year=' ~ year if year }}">Browse all items &rarr;</a>
+    <a class="btn btn-light btn-sm" href="/items.csv?dept={{ dq }}{{ '&year=' ~ year if year }}">{{ ui.icon('download') }} CSV</a>
+    <a class="btn btn-light btn-sm" href="/feed.xml?department={{ dept_name|urlencode }}">{{ ui.icon('rss') }} RSS</a>
+    {% if year %}<a class="btn btn-light btn-sm" href="/department/{{ dq }}">All years</a>{% endif %}
+  </div>
+{% endcall %}
 {% endblock %}
 
-{% block scripts %}
-{% if yearly_spending and yearly_spending|length > 1 and not year %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<script>
-new Chart(document.getElementById('deptChart'), {
-    type: 'bar',
-    data: {
-        labels: [{% for y in yearly_spending %}'{{ y.year }}'{% if not loop.last %},{% endif %}{% endfor %}],
-        datasets: [{
-            label: 'Spending',
-            data: [{% for y in yearly_spending %}{{ y.spending }}{% if not loop.last %},{% endif %}{% endfor %}],
-            backgroundColor: 'rgba(59, 130, 246, 0.7)',
-            borderRadius: 4,
-        }]
-    },
-    options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-            legend: { display: false },
-            tooltip: {
-                callbacks: {
-                    label: function(ctx) {
-                        let v = ctx.parsed.y;
-                        if (v >= 1e9) return '$' + (v/1e9).toFixed(1) + 'B';
-                        if (v >= 1e6) return '$' + (v/1e6).toFixed(1) + 'M';
-                        return '$' + v.toLocaleString();
-                    }
-                }
-            }
-        },
-        scales: {
-            y: {
-                beginAtZero: true,
-                ticks: {
-                    callback: function(v) {
-                        if (v >= 1e9) return '$' + (v/1e9).toFixed(0) + 'B';
-                        if (v >= 1e6) return '$' + (v/1e6).toFixed(0) + 'M';
-                        return '$' + v;
-                    },
-                    font: { family: 'JetBrains Mono', size: 11 }
-                },
-                grid: { color: 'rgba(0,0,0,0.04)' }
-            },
-            x: {
-                ticks: { font: { family: 'JetBrains Mono', size: 11 } },
-                grid: { display: false }
-            }
-        },
-        onClick: function(e, elements) {
-            if (elements.length > 0) {
-                let year = this.data.labels[elements[0].index];
-                window.location.search = '?year=' + year;
-            }
-        }
-    }
-});
-</script>
-{% endif %}
+{% block content %}
+<div class="wrap page stack">
+
+  <div class="grid-main">
+    <section class="panel">
+      <div class="panel-head"><h2>Dollar value by year</h2><span class="tiny muted">Click a year to filter this page</span></div>
+      <div class="panel-body">
+        <div class="cols">
+          {% for y in yearly %}
+          <a href="/department/{{ dq }}?year={{ y.year }}" class="{{ 'on' if y.year == year }}" title="{{ y.year }}: {{ y.spending|currency if y.spending else '$0' }} across {{ '{:,}'.format(y['items']) }} items">
+            <i style="height:{{ (100 * (y.spending or 0) / ymax)|round(1) }}%"></i><small>{{ y.year[2:] }}</small>
+          </a>
+          {% endfor %}
+        </div>
+        <p class="tiny muted" style="margin:14px 0 0">An amendment is counted at its new contract total, so contracts that come back for changes are counted more than once.</p>
+      </div>
+    </section>
+
+    <section class="panel accent-gold">
+      <div class="panel-head"><h2>Item types{% if year %}, {{ year }}{% endif %}</h2></div>
+      <div class="list">
+        {% for t in type_breakdown[:8] %}
+        <a class="list-row" href="/items?dept={{ dq }}&amp;type={{ t.item_type|urlencode }}{{ '&year=' ~ year if year }}">
+          <span class="t" style="font-weight:600">{{ t.item_type|replace('_',' ')|capitalize }}</span>
+          <span class="num small">{{ t.total|currency if t.total else '' }} <span class="muted">&middot; {{ '{:,}'.format(t.cnt) }}</span></span>
+        </a>
+        {% endfor %}
+      </div>
+    </section>
+  </div>
+
+  <div class="grid-main">
+    <section>
+      <div class="section-title"><h2>Recent items{% if year %} in {{ year }}{% endif %}</h2><a href="/items?dept={{ dq }}{{ '&year=' ~ year if year }}">All {{ "{:,}".format(stats['items']) }} &rarr;</a></div>
+      <div class="tbl-wrap">
+        <table class="tbl">
+          <thead><tr><th>Date</th><th>What it was</th><th class="num">Amount</th><th class="hide-sm">Outcome</th></tr></thead>
+          <tbody>
+          {% for it in items %}
+            <tr class="{{ 'flag' if it.dissenting_votes }}">
+              <td class="nowrap small"><a href="/meeting/{{ it.meeting_id }}"><span class="hide-sm">{{ it.meeting_date|short_date }}</span><span class="show-sm">{{ it.meeting_date|compact_date }}</span></a><div class="tiny faint">#{{ it.item_number }}{{ it.sub_item or '' }}</div></td>
+              <td class="desc"><a href="/item/{{ it.id }}" style="font-weight:400;color:var(--text)"><span class="clamp-2">{% if it.vendor %}<b style="color:var(--ink)">{{ it.vendor.rstrip(".") }}.</b> {% endif %}{{ it.description|item_title(150) }}</span></a>
+                {%- set fl = ui.flags(it, it.late_ok) %}{% if fl|trim %}<div style="margin-top:4px">{{ fl }}</div>{% endif %}</td>
+              <td class="num">{{ it.amount|currency if it.amount else '' }}</td>
+              <td class="hide-sm nowrap">{{ ui.tag(it.outcome) }}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="4" class="muted">No items.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>Top vendors{% if year %}, {{ year }}{% endif %}</h2></div>
+      <div class="panel-body">
+        {% set vmax = (top_vendors|map(attribute='total_amount')|select|max) if top_vendors|map(attribute='total_amount')|select|list else 0 %}
+        {% for v in top_vendors %}
+        <a href="/vendor/{{ v.vendor|urlencode }}" class="barrow" style="color:inherit;text-decoration:none">
+          <b style="color:var(--ink);font-weight:600;min-width:0;overflow-wrap:anywhere">{{ v.vendor }}</b>
+          <span class="num small nowrap">{{ v.total_amount|currency if v.total_amount else '' }} <span class="muted">&middot; {{ v.item_count }}</span></span>
+          {% if vmax %}<span class="bar"><i style="width:{{ (100 * (v.total_amount or 0) / vmax)|round(1) }}%"></i></span>{% endif %}
+        </a>
+        {% else %}
+        <p class="muted" style="margin:0">No vendors tagged.</p>
+        {% endfor %}
+        <p class="tiny muted" style="margin:14px 0 0">Only items with a vendor named. About half of all agenda items have none.</p>
+      </div>
+    </section>
+  </div>
+
+  <section>
+    <div class="section-title"><h2>Split votes{% if year %} in {{ year }}{% endif %}{% if split_total %} ({{ split_total }}){% endif %}</h2>{% if split_total > split|length %}<a href="/items?dept={{ dq }}&amp;split=1{{ '&year=' ~ year if year }}">All {{ split_total }} &rarr;</a>{% endif %}</div>
+    {% if split %}
+    <div class="tbl-wrap">
+      <table class="tbl">
+        <thead><tr><th>Date</th><th class="hide-sm">Vote</th><th>What it was</th><th class="num hide-sm">Amount</th><th class="hide-sm">Result</th></tr></thead>
+        <tbody>
+        {% for it in split %}
+          <tr>
+            <td class="nowrap small"><a href="/meeting/{{ it.meeting_id }}"><span class="hide-sm">{{ it.meeting_date|short_date }}</span><span class="show-sm">{{ it.meeting_date|compact_date }}</span></a><div class="tiny faint">#{{ it.item_number }}{{ it.sub_item or '' }}</div></td>
+            <td class="nowrap hide-sm">{{ ui.votes(votes.get(it.action_id)) }}<div class="tiny red" style="margin-top:4px">{{ it.dissenting_votes|clean_dissenters }}</div></td>
+            <td class="desc"><a href="/item/{{ it.id }}" style="font-weight:400;color:var(--text)"><span class="clamp-2">{% if it.vendor %}<b style="color:var(--ink)">{{ it.vendor.rstrip(".") }}.</b> {% endif %}{{ it.description|item_title(150) }}</span></a>
+              <div class="show-sm" style="margin-top:6px">{{ ui.votes(votes.get(it.action_id)) }} <span class="tiny red">{{ it.dissenting_votes|clean_dissenters }}</span></div></td>
+            <td class="num hide-sm">{{ it.amount|currency if it.amount else '' }}</td>
+            <td class="hide-sm">{{ ui.tag(it.outcome) }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div style="margin-top:10px">{{ ui.votes_legend() }}</div>
+    {% else %}
+    <div class="empty">Every recorded vote on this department's items{% if year %} in {{ year }}{% endif %} was unanimous.</div>
+    {% endif %}
+  </section>
+
+</div>
+{% endblock %}
+
+{% block head %}
+<style>
+  .cols a.on i { background: var(--gold); }
+  .cols a.on small { color: var(--ink); font-weight: 700; }
+  .show-sm { display: none; }
+  @media (max-width: 720px) {
+    .show-sm { display: block; } a > span.show-sm { display: inline; }
+    .tbl td, .tbl th { padding-left: 10px; padding-right: 10px; }
+  }
+</style>
 {% endblock %}

@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% import "_macros.html" as ui %}
+{% block title %}Feeds and data — Granite State G&amp;C Tracker{% endblock %}
+{% block description %}Build an RSS feed or JSON query for any vendor, department, dollar amount or keyword on New Hampshire Governor and Council agendas.{% endblock %}
+{% block hero %}{{ ui.phead("Feeds and data", crumbs=[("Home","/"),("Feeds and data",None)], lede="Get a ping when something you care about lands on a Governor and Council agenda, or pull the records into your own tools. Everything here is free and needs no account.") }}{% endblock %}
+
+{% block content %}
+<div class="wrap page stack">
+
+  <section>
+    <div class="section-title"><h2>Build a feed</h2></div>
+    <form class="filters" id="builder" onsubmit="return false" style="margin-top:14px">
+      <div class="field grow"><label for="b-q">Words in the description</label><input class="input" id="b-q" name="q" placeholder="sole source"></div>
+      <div class="field grow"><label for="b-vendor">Vendor</label><input class="input" id="b-vendor" name="vendor" placeholder="Gordon-Darby"></div>
+      <div class="field grow"><label for="b-dept">Department</label>
+        <select class="select" id="b-dept" name="department"><option value="">Any</option>{% for d in depts %}<option value="{{ d }}">{{ d|dept }}</option>{% endfor %}</select></div>
+      <div class="field"><label for="b-type">Type</label>
+        <select class="select" id="b-type" name="type"><option value="">Any</option>{% for t in ['contract','amendment','grant','nomination','lease','transfer','payment','waiver','expenditure','permit','personnel'] %}<option>{{ t }}</option>{% endfor %}</select></div>
+      <div class="field"><label for="b-min">Minimum $</label><input class="input" id="b-min" name="min_amount" inputmode="numeric" placeholder="1000000" style="width:140px"></div>
+      <div class="field"><label for="b-year">Year</label>
+        <select class="select" id="b-year" name="year"><option value="">Any</option>{% for y in years %}<option>{{ y }}</option>{% endfor %}</select></div>
+      <label class="check"><input type="checkbox" name="late" value="1"> Late items</label>
+      <label class="check"><input type="checkbox" name="tabled" value="1"> Tabled</label>
+    </form>
+    <div class="panel accent-gold" style="margin-top:16px">
+      <div class="panel-body stack-sm">
+        <div class="row-between"><span class="eyebrow">RSS feed (for a feed reader, Slack, Zapier or IFTTT)</span><a class="btn btn-sm btn-ghost" id="o-rss-open" href="/feed.xml" target="_blank" rel="noopener">{{ ui.icon('rss') }} Open</a></div>
+        <code class="mono small" id="o-rss" style="display:block;word-break:break-all;color:var(--ink)">https://executivecouncilnh.com/feed.xml</code>
+        <div class="row-between" style="padding-top:12px;border-top:1px solid var(--rule)"><span class="eyebrow">JSON (up to 1,000 items with recorded votes)</span><a class="btn btn-sm btn-ghost" id="o-json-open" href="/api/items" target="_blank" rel="noopener">Open</a></div>
+        <code class="mono small" id="o-json" style="display:block;word-break:break-all;color:var(--ink)">https://executivecouncilnh.com/api/items</code>
+      </div>
+    </div>
+    <p class="small muted" style="margin-top:10px">Paste the RSS address into Slack (<span class="mono">/feed subscribe</span>), Feedly, Inoreader or a Zapier "RSS by Zapier" trigger to get a message each time a matching item is posted.</p>
+  </section>
+
+  <div class="grid-2">
+    <section>
+      <div class="section-title"><h2>Filters</h2></div>
+      <div class="tbl-wrap" style="margin-top:10px">
+        <table class="tbl tbl-compact">
+          <thead><tr><th>Parameter</th><th>Example</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">q</td><td class="mono">sole+source</td><td>Words in the item description</td></tr>
+            <tr><td class="mono">vendor</td><td class="mono">cives</td><td>Vendor name contains</td></tr>
+            <tr><td class="mono">department</td><td class="mono">transportation</td><td>Department name contains</td></tr>
+            <tr><td class="mono">type</td><td class="mono">contract</td><td>contract, amendment, grant, nomination, lease ...</td></tr>
+            <tr><td class="mono">min_amount, max_amount</td><td class="mono">1000000</td><td>Dollar range</td></tr>
+            <tr><td class="mono">year, from, to</td><td class="mono">from=2025-01-01</td><td>Meeting date</td></tr>
+            <tr><td class="mono">meeting</td><td class="mono">349</td><td>One meeting's items</td></tr>
+            <tr><td class="mono">late, tabled, consent</td><td class="mono">late=1</td><td>Late items, tabled items, consent calendar</td></tr>
+            <tr><td class="mono">limit</td><td class="mono">500</td><td>RSS up to 500, JSON up to 1,000</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <section>
+      <div class="section-title"><h2>Other endpoints</h2></div>
+      <div class="list" style="margin-top:6px">
+        <div class="list-row" style="padding-left:0"><span><span class="t mono">/feed.xml</span><br><span class="s">RSS, newest first, with every filter above.</span></span></div>
+        <div class="list-row" style="padding-left:0"><span><span class="t mono">/api/items</span><br><span class="s">JSON with department, vendor, amount, outcome and who voted no. Open to any website (CORS).</span></span></div>
+        <div class="list-row" style="padding-left:0"><span><span class="t mono">/export/meeting/&lt;id&gt;</span><br><span class="s">CSV of one meeting's agenda. The button is on every meeting page.</span></span></div>
+        <div class="list-row" style="padding-left:0"><span><span class="t mono">/api/stats</span><br><span class="s">Record counts as JSON.</span></span></div>
+        <div class="list-row" style="padding-left:0"><span><span class="t">Source code</span><br><span class="s"><a href="https://github.com/cmaidmentnh/executive-council">github.com/cmaidmentnh/executive-council</a>, including the scraper.</span></span></div>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="panel-head"><h2>Read before you cite</h2></div>
+    <div class="panel-body prose" style="font-size:16px">
+      <p>Agendas are added the morning they post. Votes come from the official minutes, which the Secretary of State posts weeks after each meeting, so the newest meetings show "votes pending."</p>
+      <p>An amendment's dollar figure is the new total value of the contract, not the increase. Adding up amounts across items counts the same contract more than once.</p>
+      <p>Vendor names, departments and votes are parsed from the agenda and minutes text. Check the linked source document before relying on a figure.</p>
+    </div>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  var f = document.getElementById('builder'), base = 'https://executivecouncilnh.com';
+  function build() {
+    var p = new URLSearchParams();
+    Array.prototype.forEach.call(f.elements, function (el) {
+      if (!el.name) return;
+      if (el.type === 'checkbox') { if (el.checked) p.set(el.name, '1'); return; }
+      var v = el.value.trim(); if (el.name === 'min_amount') v = v.replace(/[^0-9]/g, '');
+      if (v) p.set(el.name, v);
+    });
+    var qs = p.toString() ? '?' + p.toString() : '';
+    document.getElementById('o-rss').textContent = base + '/feed.xml' + qs;
+    document.getElementById('o-json').textContent = base + '/api/items' + qs;
+    document.getElementById('o-rss-open').href = '/feed.xml' + qs;
+    document.getElementById('o-json-open').href = '/api/items' + qs;
+  }
+  f.addEventListener('input', build); f.addEventListener('change', build); build();
+})();
+</script>
+{% endblock %}

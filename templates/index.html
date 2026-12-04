@@ -42,7 +42,7 @@
         <div class="row" style="gap:28px">
           <div><div class="eyebrow">Items</div><div class="num" style="font-size:22px;font-weight:600">{{ latest.item_count }}</div></div>
           {% if latest.total_value %}<div><div class="eyebrow">Dollar value</div><div class="num" style="font-size:22px;font-weight:600">{{ latest.total_value|currency }}</div></div>{% endif %}
-          {% if latest.late %}<div><div class="eyebrow">Late items</div><div class="num" style="font-size:22px;font-weight:600;color:var(--amber)">{{ latest.late }}</div></div>{% endif %}
+          {% if latest.late and late_ok %}<div><div class="eyebrow">Late items</div><div class="num" style="font-size:22px;font-weight:600;color:var(--amber)">{{ latest.late }}</div></div>{% endif %}
           {% if latest.sole %}<div><div class="eyebrow">Sole source</div><div class="num red" style="font-size:22px;font-weight:600">{{ latest.sole }}</div></div>{% endif %}
           <div><div class="eyebrow">Votes</div><div style="font-size:15px;padding-top:4px" class="{{ 'green' if latest.votes else 'muted' }}">{{ 'Recorded' if latest.votes else 'Posted with the minutes' }}</div></div>
         </div>
@@ -53,7 +53,7 @@
         <a class="list-row" href="/item/{{ it.id }}">
           <div style="min-width:0">
             <div class="t truncate">{{ it.vendor or it.description|item_title }}</div>
-            <div class="s truncate">#{{ it.item_number }}{{ it.sub_item or '' }} &middot; {{ it.department|dept }}{{ ui.flags(it) }}</div>
+            <div class="s truncate">#{{ it.item_number }}{{ it.sub_item or '' }} &middot; {{ it.department|dept }}{{ ui.flags(it, late_ok) }}</div>
           </div>
           <span class="num nowrap" style="font-weight:600">{{ it.amount|currency }}</span>
         </a>

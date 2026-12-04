@@ -1,10 +1,9 @@
 {% extends "base.html" %}
-{% block title %}{{ title }} — Granite State G&C Tracker{% endblock %}
-
+{% import "_macros.html" as ui %}
+{% block title %}{{ title }} — Granite State G&amp;C Tracker{% endblock %}
+{% block hero %}{{ ui.phead(title) }}{% endblock %}
 {% block content %}
-<div class="max-w-sm mx-auto py-12 text-center">
-    <h1 class="text-2xl font-extrabold text-slate-900 tracking-tight mb-4">{{ title }}</h1>
-    <p class="text-sm text-slate-500 mb-6">{{ message }}</p>
-    <a href="/" class="text-sm text-blue-600 hover:underline">Back to home</a>
+<div class="wrap page">
+  <div class="auth"><p class="prose">{{ message }}</p><a class="btn btn-sm" href="/">Home</a></div>
 </div>
 {% endblock %}

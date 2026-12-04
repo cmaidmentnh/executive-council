@@ -1,65 +1,98 @@
 {% extends "base.html" %}
-{% block title %}Vendors — NH Executive Council{% endblock %}
+{% import "_macros.html" as ui %}
+{% block title %}Vendors: who gets New Hampshire state contracts &middot; Granite State G&amp;C Tracker{% endblock %}
+{% block description %}Every vendor named on a New Hampshire Governor and Executive Council agenda since 2012, with item counts, dollar totals and first and last appearance.{% endblock %}
+
+{% macro sortlink(key, label) -%}
+{%- set args = request.args.to_dict() -%}{%- set _ = args.update({'sort': key}) -%}{%- set _ = args.pop('page', None) -%}
+<a href="?{{ args|urlencode }}" class="{{ 'sorted' if sort == key }}">{{ label }}{% if sort == key %} &darr;{% endif %}</a>
+{%- endmacro %}
+
+{% block hero %}
+{{ ui.phead("Vendors", crumbs=[("Home","/"),("Vendors",None)],
+   lede="Companies, nonprofits, towns and agencies named as the vendor on a Governor and Council agenda item. Names that differ only by a comma before Inc. or LLC are merged.") }}
+{% endblock %}
 
 {% block content %}
+<div class="wrap page stack">
 
-<div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
-    <div>
-        <h1 class="text-2xl font-extrabold text-slate-900 tracking-tight">Vendors</h1>
-        <p class="text-sm text-slate-500 mt-1">{{ "{:,}".format(total) }} vendors{% if search %} matching "{{ search }}"{% endif %} ranked by total contract value</p>
+  <form class="filters" method="get" action="/vendors" role="search">
+    <div class="field grow">
+      <label for="vq">Vendor name</label>
+      <input class="input" id="vq" type="search" name="q" value="{{ search }}" placeholder="e.g. Pike, Dartmouth, Community Action">
     </div>
-    <form action="/vendors" method="get" class="flex items-center gap-2">
-        <input type="text" name="q" value="{{ search }}" placeholder="Search vendors..." class="form-input" style="width:220px;">
-        <button type="submit" class="btn btn-primary btn-sm">Search</button>
-    </form>
-</div>
-
-<!-- Sort options -->
-<div class="flex items-center gap-2 flex-wrap mb-6">
-    <span class="text-xs text-slate-400 mr-1">Sort:</span>
-    <a href="/vendors?q={{ search }}&sort=amount" class="btn {% if sort == 'amount' %}btn-primary{% else %}btn-outline{% endif %} btn-sm">By Value</a>
-    <a href="/vendors?q={{ search }}&sort=items" class="btn {% if sort == 'items' %}btn-primary{% else %}btn-outline{% endif %} btn-sm">By Items</a>
-    <a href="/vendors?q={{ search }}&sort=recent" class="btn {% if sort == 'recent' %}btn-primary{% else %}btn-outline{% endif %} btn-sm">Most Recent</a>
-    <a href="/vendors?q={{ search }}&sort=name" class="btn {% if sort == 'name' %}btn-primary{% else %}btn-outline{% endif %} btn-sm">A-Z</a>
-</div>
-
-<div class="card">
-    <div class="table-wrap">
-        <table class="data-table">
-            <thead>
-                <tr>
-                    <th>Vendor</th>
-                    <th class="text-right">Items</th>
-                    <th class="text-right">Total Value</th>
-                    <th class="hide-mobile">First Seen</th>
-                    <th class="hide-mobile">Last Seen</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for v in vendors %}
-                <tr class="clickable-row" onclick="window.location='/vendor/{{ v.vendor|urlencode }}'">
-                    <td><a href="/vendor/{{ v.vendor|urlencode }}">{{ v.vendor }}</a></td>
-                    <td class="text-right font-mono text-sm text-slate-500">{{ "{:,}".format(v.item_count) }}</td>
-                    <td class="text-right font-mono text-sm font-bold text-slate-900">{{ v.total_amount|currency }}</td>
-                    <td class="font-mono text-sm text-slate-500 hide-mobile">{{ v.first_seen|compact_date }}</td>
-                    <td class="font-mono text-sm text-slate-500 hide-mobile">{{ v.last_seen|compact_date }}</td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
+    <div class="field">
+      <label for="vfrom">From</label>
+      <select class="select" id="vfrom" name="from">
+        <option value="">Any year</option>
+        {% for y in years|reverse %}<option value="{{ y }}" {{ 'selected' if yfrom == y }}>{{ y }}</option>{% endfor %}
+      </select>
     </div>
-</div>
+    <div class="field">
+      <label for="vto">To</label>
+      <select class="select" id="vto" name="to">
+        <option value="">Any year</option>
+        {% for y in years %}<option value="{{ y }}" {{ 'selected' if yto == y }}>{{ y }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="vsort">Sort by</label>
+      <select class="select" id="vsort" name="sort">
+        {% for k, l in [('amount','Total value'),('items','Number of items'),('recent','Most recent'),('name','Name')] %}
+        <option value="{{ k }}" {{ 'selected' if sort == k }}>{{ l }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <button class="btn" type="submit">Apply</button>
+    {% if search or yfrom or yto or sort != 'amount' %}<a class="btn btn-ghost" href="/vendors">Clear</a>{% endif %}
+  </form>
 
-{% if total > per_page %}
-<div class="pagination">
-    {% if page > 1 %}
-    <a href="?q={{ search }}&sort={{ sort }}&page={{ page - 1 }}" class="page-btn">&larr; Previous</a>
-    {% endif %}
-    <span class="page-info">Page {{ page }} of {{ (total / per_page)|round(0, 'ceil')|int }}</span>
-    {% if page * per_page < total %}
-    <a href="?q={{ search }}&sort={{ sort }}&page={{ page + 1 }}" class="page-btn">Next &rarr;</a>
-    {% endif %}
-</div>
-{% endif %}
+  <div class="row-between">
+    <p class="muted small" style="margin:0">
+      <b class="num" style="color:var(--ink)">{{ "{:,}".format(total) }}</b> vendor{{ '' if total == 1 else 's' }}
+      {%- if search %} matching &ldquo;{{ search }}&rdquo;{% endif %}
+      {%- if yfrom or yto %} with items {% if yfrom and yto %}from {{ yfrom }} to {{ yto }}{% elif yfrom %}since {{ yfrom }}{% else %}through {{ yto }}{% endif %}{% endif %}.
+      Totals count only items in that range.
+    </p>
+  </div>
 
+  {% if vendors %}
+  <div class="tbl-wrap">
+    <table class="tbl">
+      <thead><tr>
+        <th>{{ sortlink('name', 'Vendor') }}</th>
+        <th class="hide-sm">City</th>
+        <th class="num hide-sm">{{ sortlink('items', 'Items') }}</th>
+        <th class="num">{{ sortlink('amount', 'Total') }}</th>
+        <th class="hide-sm">First</th>
+        <th>{{ sortlink('recent', 'Last') }}</th>
+      </tr></thead>
+      <tbody>
+      {% for v in vendors %}
+        <tr>
+          <td><a href="/vendor/{{ v.vendor|urlencode }}">{{ v.vendor }}</a><div class="tiny faint show-sm">{{ v.place }}{{ ' · ' if v.place }}{{ v.item_count }} item{{ '' if v.item_count == 1 else 's' }}</div></td>
+          <td class="hide-sm muted small nowrap">{{ v.place }}</td>
+          <td class="num hide-sm">{{ "{:,}".format(v.item_count) }}</td>
+          <td class="num">{{ v.total_amount|currency if v.total_amount else '' }}</td>
+          <td class="hide-sm small muted nowrap">{{ v.first_seen|short_date }}</td>
+          <td class="small nowrap"><span class="hide-sm">{{ v.last_seen|short_date }}</span><span class="show-sm">{{ v.last_seen|compact_date }}</span></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ ui.pager(page, pages, total, 'vendors') }}
+  <p class="tiny muted">Totals add every dollar figure on the vendor's items. An amendment is listed at its new contract total, so a contract amended several times is counted more than once. About half of agenda items have no vendor tagged; <a href="/search">search</a> the full text to find the rest.</p>
+  {% else %}
+  <div class="empty">No vendors match. Try fewer words or a wider year range{% if search %}, or <a href="/search?q={{ search|urlencode }}">search every agenda item for &ldquo;{{ search }}&rdquo;</a>{% endif %}.</div>
+  {% endif %}
+
+</div>
+{% endblock %}
+
+{% block head %}
+<style>
+  .show-sm { display: none; }
+  @media (max-width: 720px) { .show-sm { display: block; } td > span.show-sm { display: inline; } .tbl td, .tbl th { padding-left: 10px; padding-right: 10px; } }
+</style>
 {% endblock %}

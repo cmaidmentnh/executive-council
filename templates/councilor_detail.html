@@ -1,105 +1,184 @@
 {% extends "base.html" %}
-{% block title %}{{ councilor.name }} — NH Executive Council{% endblock %}
+{% import "_macros.html" as ui %}
+{% set party_name = 'Republican' if person.party == 'R' else 'Democrat' if person.party == 'D' else person.party %}
+{% block title %}{{ person.name }}: Executive Council Voting Record — Granite State G&amp;C Tracker{% endblock %}
+{% block description %}{{ person.name }} ({{ person.party }}), New Hampshire Executive Council District {{ person.districts|join(', ') }}: {{ "{:,}".format(person.total) }} recorded votes since 2012, including {{ "{:,}".format(person.no) }} no votes, with the items and how the rest of the council voted.{% endblock %}
+{% block head %}
+<style>
+  .yearchips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .yearchips a { display: inline-grid; place-items: center; min-width: 52px; height: 34px; padding: 0 10px; border: 1px solid var(--rule-2); color: var(--ink); font: 600 13px var(--mono); }
+  .yearchips a:hover { border-color: var(--ink); text-decoration: none; }
+  .yearchips a.cur { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .yearchips a small { font: 500 11px var(--mono); color: var(--red); margin-left: 6px; }
+  .yearchips a.cur small { color: #ff9c8f; }
+  .only { font: 800 10px var(--display); letter-spacing: .1em; text-transform: uppercase; color: var(--red); white-space: nowrap; }
+  .agree-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: baseline; padding: 10px 0; border-top: 1px solid var(--rule); }
+  .agree-row:first-child { border-top: 0; }
+  .agree-row .bar { grid-column: 1 / -1; }
+  .stat .v.yna { font-size: 18px; white-space: nowrap; padding-top: 4px; }
+  .show-sm-inline { display: none; }
+  @media (max-width: 720px) { .show-sm-inline { display: inline; } }
+  .term-list { margin: 0; padding: 0; list-style: none; }
+  .term-list li { padding: 8px 0; border-top: 1px solid var(--rule); display: flex; justify-content: space-between; gap: 12px; }
+  .term-list li:first-child { border-top: 0; }
+
+  @media (max-width: 720px) {
+    .tbl.cards thead { display: none; }
+    .tbl.cards tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; padding: 12px 14px; border-bottom: 1px solid var(--rule); }
+    .tbl.cards tr:last-child { border-bottom: 0; }
+    .tbl.cards td { display: block; padding: 0; border: 0; max-width: none; }
+    .tbl.cards td.full { grid-column: 1 / -1; }
+    .tbl.cards td.end { text-align: right; grid-row: 1; grid-column: 2; }
+    .tbl.cards td.end .tiny { margin-left: auto; }
+    .tbl.cards tr.flag { box-shadow: inset 3px 0 0 var(--red); }
+    .tbl.cards tr.flag td:first-child { box-shadow: none; }
+  }
+</style>
+{% endblock %}
+
+{% block hero %}
+{% set lede %}{{ party_name }}, District {{ person.districts|join(' and ') }}. {% if person.current %}Serving since {{ person.first[:4] }}{% else %}Served {% for s in person.spans %}{{ s[0] }}&ndash;{{ s[1] or 'now' }}{{ ', ' if not loop.last }}{% endfor %}{% endif %}.{% endset %}
+{% call ui.phead(person.name, crumbs=[("Councilors","/councilors"), (person.name, None)], lede=lede) %}
+  <div class="phead-stats">
+    {% if term %}
+    <div class="phead-stat"><b>{{ "{:,}".format(term.yes or 0) }}</b><span>Yes this term</span></div>
+    <div class="phead-stat hot"><b>{{ "{:,}".format(term.no or 0) }}</b><span>No this term</span></div>
+    <div class="phead-stat"><b>{{ term.lone }}</b><span>Only no this term</span></div>
+    {% endif %}
+    <div class="phead-stat"><b>{{ "{:,}".format(person.total) }}</b><span>Votes since 2012</span></div>
+    <div class="phead-stat hot"><b>{{ "{:,}".format(person.no) }}</b><span>No since 2012</span></div>
+  </div>
+  <div class="phead-actions">
+    <a class="btn btn-light btn-sm" href="/councilor/{{ councilor.id }}/no-votes.csv{{ '?year=' ~ year if year }}">{{ ui.icon('download') }} No votes CSV</a>
+    <a class="btn btn-light btn-sm" href="/contested?councilor={{ person.name|urlencode }}&amp;period={{ 'term' if person.current else 'all' }}">Split votes {{ 'this term' if person.current else '' }}</a>
+  </div>
+{% endcall %}
+{% endblock %}
 
 {% block content %}
+<div class="wrap page stack">
 
-<!-- Header -->
-<div class="mb-8">
-    <a href="/councilors" class="text-xs font-bold text-blue-600 uppercase tracking-wide no-underline hover:underline">&larr; All Councilors</a>
-    <div class="flex items-center gap-3 mt-3 flex-wrap">
-        <h1 class="text-2xl font-extrabold text-slate-900 tracking-tight">{{ councilor.name }}</h1>
-        <span class="badge badge-{{ councilor.party|lower }} text-sm px-3 py-1">{{ councilor.party }}</span>
-    </div>
-    <p class="text-sm text-slate-500 mt-1">District {{ councilor.district }}</p>
-</div>
+  {# ---- Record summary ---- #}
+  <div class="stats">
+    {% if term %}
+    <div class="stat"><div class="k">This term</div><div class="v">{{ "{:,}".format(term.total or 0) }}</div><div class="tiny muted">votes since {{ term_start|short_date }}</div></div>
+    <div class="stat"><div class="k">Yes / No / Abstain</div><div class="v yna"><span>{{ "{:,}".format(term.yes or 0) }}</span> <span class="faint">/</span> <span class="red">{{ term.no or 0 }}</span> <span class="faint">/</span> {{ term.abstain or 0 }}</div><div class="tiny muted">this term</div></div>
+    {% endif %}
+    {% if not term or person.total != term.total %}
+    <div class="stat"><div class="k">Career</div><div class="v">{{ "{:,}".format(person.total) }}</div><div class="tiny muted">recorded votes since 2012</div></div>
+    <div class="stat"><div class="k">Yes / No / Abstain</div><div class="v yna"><span>{{ "{:,}".format(person.yes) }}</span> <span class="faint">/</span> <span class="red">{{ person.no }}</span> <span class="faint">/</span> {{ person.abstain }}</div><div class="tiny muted">since 2012</div></div>
+    {% endif %}
+    <div class="stat"><div class="k">Only no</div><div class="v">{{ person.lone }}</div><div class="tiny muted">votes as the sole no, since 2012</div></div>
+  </div>
 
-<!-- Terms + Voting side by side -->
-<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
-    <!-- Terms -->
-    <div class="card">
-        <div class="card-header">
-            <span class="card-title">Terms of Service</span>
-        </div>
-        <div class="card-body">
-            <div class="flex flex-wrap gap-3">
-                {% for t in terms %}
-                <div class="bg-slate-50 border border-slate-100 rounded-md px-4 py-2.5">
-                    <div class="font-mono text-sm font-semibold text-slate-900">{{ t.start_date|short_date }} &rarr; {{ t.end_date|short_date if t.end_date else 'Present' }}</div>
-                    <div class="text-xs text-slate-400">District {{ t.district }}</div>
-                    {% if t.notes %}<div class="text-xs text-slate-400 mt-0.5">{{ t.notes }}</div>{% endif %}
-                </div>
-                {% endfor %}
-            </div>
-        </div>
-    </div>
-
-    <!-- Voting Record -->
-    <div class="card">
-        <div class="card-header">
-            <span class="card-title">Voting Record</span>
-        </div>
-        <div class="card-body">
-            {% set total = vote_summary|map(attribute='cnt')|sum %}
-            {% for v in vote_summary %}
-            <div class="vote-bar-wrap">
-                <div class="vote-bar-header">
-                    <span class="vote-bar-label {{ v.vote }}">{{ v.vote }}</span>
-                    <span class="vote-bar-count">{{ "{:,}".format(v.cnt) }} <span class="text-slate-400 font-normal">({{ "%.1f"|format(v.cnt / total * 100) if total else 0 }}%)</span></span>
-                </div>
-                <div class="vote-bar-track">
-                    <div class="vote-bar-fill {{ v.vote }}" style="width: {{ (v.cnt / total * 100) if total else 0 }}%;"></div>
-                </div>
-            </div>
-            {% endfor %}
-        </div>
-    </div>
-</div>
-
-<!-- Dissents table -->
-{% if dissents %}
-<div class="card">
-    <div class="card-header">
-        <span class="card-title">Dissenting Votes ({{ "{:,}".format(dissent_total) }})</span>
-    </div>
-    <div class="table-wrap">
-        <table class="data-table">
-            <thead>
-                <tr>
-                    <th>Date</th>
-                    <th>Item</th>
-                    <th>Description</th>
-                    <th>Vendor</th>
-                    <th class="text-right">Amount</th>
-                    <th class="text-center">Outcome</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for d in dissents %}
-                <tr class="row-contested clickable-row" onclick="window.location='{% if d.item_id %}/item/{{ d.item_id }}{% else %}/meeting/{{ d.meeting_id }}{% endif %}'">
-                    <td class="whitespace-nowrap"><a href="/meeting/{{ d.meeting_id }}" onclick="event.stopPropagation()">{{ d.meeting_date|compact_date }}</a></td>
-                    <td class="font-mono text-xs font-bold text-slate-400">#{{ d.item_number or '?' }}</td>
-                    <td style="max-width:350px;" class="text-[13px] truncate">{{ d.description[:200] if d.description else '' }}</td>
-                    <td class="text-xs">{% if d.vendor %}<a href="/vendor/{{ d.vendor|urlencode }}" onclick="event.stopPropagation()">{{ d.vendor[:25] }}</a>{% endif %}</td>
-                    <td class="text-right font-mono text-sm font-bold text-slate-900">{{ d.amount|currency }}</td>
-                    <td class="text-center"><span class="badge badge-{{ d.outcome or 'approved' }}">{{ d.outcome or '?' }}</span></td>
-                </tr>
-                {% endfor %}
-            </tbody>
+  <div class="grid-main">
+    {# ---- No votes ---- #}
+    <section style="min-width:0">
+      <div class="section-title">
+        <h2>No votes{% if year %} in {{ year }}{% endif %}</h2>
+        <span class="tiny muted">{{ "{:,}".format(no_total) }} {{ 'vote' if no_total == 1 else 'votes' }}</span>
+      </div>
+      <div class="yearchips" style="margin:14px 0 14px" aria-label="Filter by year">
+        <a href="/councilor/{{ councilor.id }}" class="{{ 'cur' if not year }}">All</a>
+        {% for y in years|reverse %}
+        <a href="?year={{ y.y }}" class="{{ 'cur' if year == y.y }}" title="{{ y.total }} votes, {{ y.no }} no">{{ y.y }}{% if y.no %}<small>{{ y.no }}</small>{% endif %}</a>
+        {% endfor %}
+      </div>
+      {% if rows %}
+      <div class="tbl-wrap">
+        <table class="tbl cards">
+          <thead><tr><th>Date</th><th>What it was</th><th class="num hide-sm">Amount</th><th>Vote</th></tr></thead>
+          <tbody>
+          {% for r in rows %}
+            {% set vm = vote_map.get(r.action_id, []) %}
+            <tr class="{{ 'flag' if r.n_no == 1 }}">
+              <td class="nowrap"><a href="/meeting/{{ r.meeting_id }}">{{ r.meeting_date|short_date }}</a><div class="faint tiny">#{{ r.item_number }}{{ r.sub_item or '' }}</div></td>
+              <td class="desc full">
+                <a href="{{ '/item/%s'|format(r.item_id) if r.item_id else '/meeting/%s'|format(r.meeting_id) }}" style="font-weight:400;color:var(--text)"><span class="clamp-2">{% if r.vendor %}<b style="color:var(--ink)">{{ r.vendor|trim|trim('.') }}.</b> {% endif %}{{ (r.item_desc or r.action_desc)|item_title }}</span></a>
+                {% if r.department %}<div class="tiny muted truncate" style="margin-top:3px">{{ r.department|dept }}</div>{% endif %}
+                <div class="tiny" style="margin-top:6px">{% if r.n_no == 1 %}<span class="only" style="margin-right:8px">Only no vote</span>{% endif %}<span class="show-sm-inline">{% if r.amount %}<span class="num">{{ r.amount|currency }}</span> {% endif %}</span>{{ ui.tag(r.outcome) }}</div>
+              </td>
+              <td class="num hide-sm">{{ r.amount|currency if r.amount else '' }}</td>
+              <td class="nowrap end">{{ ui.votes(vm) }}{% if r.n_no > 1 %}<div class="tiny red" style="margin-top:4px;white-space:normal;max-width:130px">{{ vm|selectattr('vote','equalto','no')|map(attribute='last')|reject('equalto', last)|join(', ') }}</div>{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
         </table>
+      </div>
+      <div class="row-between" style="margin-top:10px">{{ ui.votes_legend() }}<span class="tiny muted">Red edge: the only no vote. Names under the squares: others who also voted no.</span></div>
+      {{ ui.pager(page, pages, no_total, 'no votes') }}
+      {% else %}
+      <div class="empty">No recorded no votes{% if year %} in {{ year }}{% endif %}.</div>
+      {% endif %}
+    </section>
+
+    {# ---- Sidebar ---- #}
+    <div class="stack">
+      <section class="panel">
+        <div class="panel-head"><h2>Votes with, on split votes</h2></div>
+        <div class="panel-body">
+          {% for a in agree[:8] %}
+          <a class="agree-row" href="/councilor/{{ a.id }}" style="color:inherit;text-decoration:none">
+            <span class="row" style="gap:8px;flex-wrap:nowrap">{{ ui.party(a.party) }}<b style="color:var(--ink)">{{ a.name }}</b></span>
+            <span class="num small"><b>{{ a.pct|round(0)|int }}%</b> <span class="muted">of {{ a.n }}</span></span>
+            <span class="bar"><i style="width:{{ a.pct|round(1) }}%"></i></span>
+          </a>
+          {% else %}
+          <p class="muted small" style="margin:0">Not enough split votes{% if year %} in {{ year }}{% endif %} to compare.</p>
+          {% endfor %}
+          <p class="tiny muted" style="margin:12px 0 0">Share of split votes{% if year %} in {{ year }}{% endif %} (any no or abstention) on which both voted the same way. Colleagues with fewer than five shared split votes are left out.</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>Motions</h2></div>
+        <div class="panel-body">
+          <dl class="kv" style="border-top:0;grid-template-columns:minmax(0,1fr) auto">
+            {% if person.current %}
+            <dt>Moved, this term</dt><dd class="num right">{{ "{:,}".format(motions.moved_term or 0) }}</dd>
+            <dt>Seconded, this term</dt><dd class="num right">{{ "{:,}".format(motions.seconded_term or 0) }}</dd>
+            {% endif %}
+            <dt>Moved, since 2012</dt><dd class="num right">{{ "{:,}".format(motions.moved or 0) }}</dd>
+            <dt>Seconded, since 2012</dt><dd class="num right">{{ "{:,}".format(motions.seconded or 0) }}</dd>
+          </dl>
+          <p class="tiny muted" style="margin:10px 0 0">Motions and seconds on agenda items as named in the minutes.</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>Terms</h2></div>
+        <div class="panel-body" style="padding-top:8px;padding-bottom:8px">
+          <ul class="term-list">
+            {% for t in person.terms|reverse %}
+            <li><span>{{ t.start_date|short_date }} &ndash; {{ t.end_date|short_date if t.end_date else 'present' }}{% if t.notes %}<div class="tiny muted">{{ t.notes }}</div>{% endif %}</span><span class="faint small nowrap">District {{ t.district }}</span></li>
+            {% endfor %}
+          </ul>
+        </div>
+      </section>
     </div>
-</div>
+  </div>
 
-{% if dissent_total > per_page %}
-<div class="pagination">
-    {% if page > 1 %}
-    <a href="?page={{ page - 1 }}" class="page-btn">&larr; Previous</a>
-    {% endif %}
-    <span class="page-info">Page {{ page }} of {{ (dissent_total / per_page)|round(0, 'ceil')|int }}</span>
-    {% if page * per_page < dissent_total %}
-    <a href="?page={{ page + 1 }}" class="page-btn">Next &rarr;</a>
-    {% endif %}
-</div>
-{% endif %}
-{% endif %}
+  {% if opposed %}
+  <section>
+    <div class="section-title"><h2>Appointments voted against</h2><span class="tiny muted">{{ opposed|length }}</span></div>
+    <div class="tbl-wrap">
+      <table class="tbl">
+        <thead><tr><th>Date</th><th>Person</th><th>Position</th><th class="hide-sm">Also voting no</th></tr></thead>
+        <tbody>
+        {% for o in opposed %}
+          <tr>
+            <td class="nowrap"><a href="/meeting/{{ o.meeting_id }}">{{ o.meeting_date|short_date }}</a><div class="faint tiny">{{ o.action_type|title }}</div></td>
+            <td><b style="color:var(--ink)">{{ o.person_name }}</b>{% if o.person_city %}<div class="tiny muted">{{ o.person_city }}</div>{% endif %}</td>
+            <td class="desc small">{{ o.position_title }}</td>
+            <td class="hide-sm small">{{ 'All councilors' if 'ALL' in o.others else (o.others|join(', ') or 'None') }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="tiny muted" style="margin:10px 0 0">From the names of councilors voting no as listed in the minutes for confirmations, nominations and resignations.</p>
+  </section>
+  {% endif %}
 
+</div>
 {% endblock %}

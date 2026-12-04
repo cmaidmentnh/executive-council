@@ -1,180 +1,238 @@
 {% extends "base.html" %}
-{% block title %}{{ meeting.meeting_date|short_date }} — NH Executive Council{% endblock %}
+{% import "_macros.html" as ui %}
+{% set mdate = meeting.meeting_date|short_date %}
+{% block title %}{{ mdate }} G&amp;C meeting — Granite State G&amp;C Tracker{% endblock %}
+{% block description %}The {{ mdate }} New Hampshire Governor and Executive Council agenda: {{ summary['items'] }} items{% if summary.value %} worth {{ summary.value|currency }}{% endif %}{% if summary.votes %}, with each councilor's vote{% endif %}.{% endblock %}
+
+{% block head %}
+<style>
+  .agenda td.n { width: 64px; font-family: var(--mono); font-size: 13.5px; color: var(--muted); white-space: nowrap; }
+  .agenda td.v { width: 215px; }
+  .agenda td.n a { display: block; margin-top: 6px; color: var(--link); font-weight: 400; }
+  .agenda td.n svg { width: 15px; height: 15px; }
+  .agenda .hl { font-weight: 400; color: var(--text); }
+  .agenda .hl b { color: var(--ink); font-weight: 700; }
+  .agenda .meta { margin-top: 5px; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 13px; color: var(--muted); }
+  .agenda .meta a { font-weight: 600; color: var(--link); font-size: 13px; }
+  .agenda .meta svg { width: 13px; height: 13px; vertical-align: -2px; }
+  .agenda tr.grp td { background: var(--paper-2); padding: 9px 14px; font: 800 11px var(--display); letter-spacing: .12em; text-transform: uppercase; color: var(--ink); border-bottom: 1px solid var(--rule-2); }
+  .agenda tr.grp td span { color: var(--faint); font-family: var(--mono); letter-spacing: 0; margin-left: 6px; }
+  .agenda tbody tr.grp:hover td { background: var(--paper-2); }
+  .agenda tr[hidden], .part[hidden] { display: none !important; }
+  .agenda .who-no { margin-top: 5px; font-size: 12.5px; color: var(--red); }
+  .agenda .vcell { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; }
+  .part-note { font-size: 14px; color: var(--muted); margin: 10px 0 12px; max-width: 80ch; }
+  .mnav { display: flex; justify-content: space-between; gap: 12px; font: 700 12px var(--display); letter-spacing: .08em; text-transform: uppercase; }
+  .filters .count { font-size: 14px; color: var(--muted); align-self: center; margin-left: auto; }
+  .phead-stat b.warn { color: #ff9c8f; }
+  @media (max-width: 720px) {
+    .agenda td.n { width: 44px; padding-right: 4px; }
+    .agenda td.v { width: auto; }
+    .agenda tr.it { display: grid; grid-template-columns: 44px auto 1fr; }
+    .agenda tr.it td { border-bottom: 0; }
+    .agenda tr.it td.desc { grid-column: 2 / 4; }
+    .agenda tr.it td.amt { grid-column: 2; padding-top: 0; text-align: left; padding-right: 4px; }
+    .agenda tr.it td.v { grid-column: 3; padding-top: 0; }
+    .agenda tr.it td.amt:empty + td.v { grid-column: 2 / 4; }
+    .agenda tr.it { border-bottom: 1px solid var(--rule); }
+    .agenda thead { display: none; }
+    .agenda .amt:empty { display: none; }
+  }
+</style>
+{% endblock %}
+
+{% block hero %}
+{% set lede %}{% if pending %}{{ summary['items'] }} agenda items. Votes are posted with the minutes, usually a few weeks after the meeting.{% elif not summary.votes %}{{ summary['items'] }} agenda items. No vote record was found for this meeting.{% else %}{{ summary['items'] }} agenda items and {{ summary.votes }} recorded votes{% if summary.split %}, {{ summary.split }} of them split{% else %}, all unanimous{% endif %}.{% endif %}{% endset %}
+{% call ui.phead(mdate ~ " meeting", crumbs=[("Meetings","/meetings"),(meeting.meeting_date[:4],"/meetings?year=" ~ meeting.meeting_date[:4]),(mdate,None)], lede=lede) %}
+  <div class="phead-stats">
+    <div class="phead-stat"><b>{{ summary['items'] }}</b><span>Items</span></div>
+    {% if summary.value %}<div class="phead-stat"><b>{{ summary.value|currency }}</b><span>Dollar value</span></div>{% endif %}
+    {% if summary.consent %}<div class="phead-stat"><b>{{ summary.consent }}</b><span>Consent calendar</span></div>{% endif %}
+    {% if summary.late %}<div class="phead-stat"><b>{{ summary.late }}</b><span>Late items</span></div>{% endif %}
+    {% if summary.sole %}<div class="phead-stat"><b>{{ summary.sole }}</b><span>Sole source</span></div>{% endif %}
+    {% if summary.votes %}
+      <div class="phead-stat"><b class="{{ 'warn' if summary.split }}">{{ summary.split }}</b><span>Split votes</span></div>
+      {% if summary.failed %}<div class="phead-stat"><b class="warn">{{ summary.failed }}</b><span>Failed</span></div>{% endif %}
+      {% if summary.tabled %}<div class="phead-stat"><b>{{ summary.tabled }}</b><span>Tabled</span></div>{% endif %}
+    {% else %}
+      <div class="phead-stat"><b style="color:#9fabbe">{{ 'Pending' if pending else 'None' }}</b><span>Votes</span></div>
+    {% endif %}
+  </div>
+  <div class="phead-actions">
+    {% if sos_url %}<a class="btn btn-light btn-sm" href="{{ sos_url }}" rel="noopener">{{ ui.icon('external') }} Agenda at the Secretary of State</a>{% endif %}
+    {% if docs.minutes %}<a class="btn btn-light btn-sm" href="{{ r2_base }}/{{ meeting.meeting_date }}/{{ docs.minutes.filename }}">{{ ui.icon('pdf') }} Minutes</a>{% endif %}
+    {% if docs.quick_results %}<a class="btn btn-light btn-sm" href="{{ r2_base }}/{{ meeting.meeting_date }}/{{ docs.quick_results.filename }}">{{ ui.icon('pdf') }} Quick results</a>{% endif %}
+    <a class="btn btn-light btn-sm" href="/export/meeting/{{ meeting.id }}">{{ ui.icon('download') }} CSV</a>
+  </div>
+{% endcall %}
+{% endblock %}
+
+{% macro agenda_table(sections, part) %}
+<div class="tbl-wrap">
+  <table class="tbl agenda">
+    <thead><tr><th>#</th><th>Item</th><th class="num">Amount</th><th>Vote</th></tr></thead>
+    <tbody>
+    {% for s in sections %}
+      <tr class="grp" data-grp><td colspan="4">{{ s.dept }}<span>{{ s['items']|length }}</span></td></tr>
+      {% for it in s['items'] %}
+      {% set vr = votes.get(it.action_id) %}
+      <tr class="it{{ ' flag' if it.split }}"
+          data-q="{{ (it.item_number ~ (it.sub_item or '') ~ ' ' ~ (it.vendor or '') ~ ' ' ~ s.dept ~ ' ' ~ (it.description or '')[:400])|lower }}"
+          data-split="{{ 1 if it.split else 0 }}" data-sole="{{ 1 if it.description and 'sole source' in it.description|lower else 0 }}"
+          data-late="{{ 1 if it.is_late_item else 0 }}" data-money="{{ 1 if it.amount and it.amount > 0 else 0 }}">
+        <td class="n">{{ it.item_number }}{{ it.sub_item or '' }}{% if it.pdf %}<a href="{{ r2_base }}/{{ meeting.meeting_date }}/{{ it.pdf }}" title="Source PDF for item {{ it.item_number }}{{ it.sub_item or '' }}" aria-label="Source PDF">{{ ui.icon('pdf') }}</a>{% endif %}</td>
+        <td class="desc">
+          <a class="hl" href="/item/{{ it.id }}">{% if it.vendor %}<b>{{ it.vendor.rstrip(".") }}.</b> {% endif %}{{ it.description|item_title(140) }}</a>
+          {% set fl = ui.flags(it)|trim %}
+          {% if fl %}<div class="meta">{{ fl|safe }}</div>{% endif %}
+        </td>
+        <td class="num amt">{{ it.amount|currency if it.amount and it.amount > 0 else '' }}</td>
+        <td class="v">
+          {% if it.action_id %}
+            <div class="vcell">{{ ui.votes(vr) }}{{ ui.tag(it.outcome) }}</div>
+            {% if it.split and vr %}<div class="who-no">No: {{ vr|selectattr('vote','equalto','no')|map(attribute='last')|join(', ') }}</div>
+            {% elif it.split %}<div class="who-no">No: {{ it.dissenting_votes|default('', true) }}</div>{% endif %}
+            {% if it.block_vote and part != 'consent' %}<div class="tiny faint" style="margin-top:4px">Voted as one block</div>{% endif %}
+          {% elif pending %}<span class="tiny faint">Pending</span>
+          {% elif summary.votes %}<span class="tiny faint">No vote recorded</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endmacro %}
 
 {% block content %}
+<div class="wrap page stack">
 
-<!-- Prev / All / Next nav -->
-<div class="flex justify-between items-center mb-6 flex-wrap gap-2">
-    {% if prev_meeting %}
-    <a href="/meeting/{{ prev_meeting.id }}" class="text-xs font-bold text-blue-600 uppercase tracking-wide no-underline hover:underline">&larr; {{ prev_meeting.meeting_date|short_date }}</a>
-    {% else %}<span></span>{% endif %}
+  <div class="mnav">
+    {% if prev_meeting %}<a href="/meeting/{{ prev_meeting.id }}">&larr; {{ prev_meeting.meeting_date|short_date }}</a>{% else %}<span></span>{% endif %}
+    {% if next_meeting %}<a href="/meeting/{{ next_meeting.id }}">{{ next_meeting.meeting_date|short_date }} &rarr;</a>{% endif %}
+  </div>
 
-    <a href="/meetings" class="text-xs font-bold text-blue-600 uppercase tracking-wide no-underline hover:underline">All Meetings</a>
+  {% if pending %}
+  <div class="alert info">The Secretary of State has not posted minutes for this meeting yet, so no votes are recorded. Votes usually appear a few weeks after the meeting.</div>
+  {% endif %}
 
-    {% if next_meeting %}
-    <a href="/meeting/{{ next_meeting.id }}" class="text-xs font-bold text-blue-600 uppercase tracking-wide no-underline hover:underline">{{ next_meeting.meeting_date|short_date }} &rarr;</a>
-    {% else %}<span></span>{% endif %}
-</div>
-
-<!-- Title -->
-<h1 class="text-2xl font-extrabold text-slate-900 tracking-tight mb-3">{{ meeting.meeting_date|short_date }}</h1>
-
-<!-- Summary strip -->
-<div class="flex flex-wrap items-center gap-2 mb-8">
-    <span class="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded text-sm">
-        <strong>{{ items|length }}</strong> items
-    </span>
-    {% if summary.total_value %}
-    <span class="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded text-sm font-mono font-bold">
-        {{ summary.total_value|currency }}
-    </span>
-    {% endif %}
-    {% if summary.contracts %}
-    <span class="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded text-xs">{{ summary.contracts }} contracts</span>
-    {% endif %}
-    {% if summary.grants %}
-    <span class="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded text-xs">{{ summary.grants }} grants</span>
-    {% endif %}
-    {% if summary.consent_items %}
-    <span class="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded text-xs">{{ summary.consent_items }} consent</span>
-    {% endif %}
-
-    <a href="/export/meeting/{{ meeting.id }}" class="btn btn-outline btn-sm">Export CSV</a>
-
-    {% for doc in docs %}
-    <a href="{{ r2_base }}/{{ meeting.meeting_date }}/{{ doc.filename }}" target="_blank" class="btn btn-outline btn-sm">
-        {% if doc.doc_type == 'minutes' %}Minutes{% elif doc.doc_type == 'quick_results' %}Quick Results{% else %}{{ doc.doc_type }}{% endif %}
-    </a>
-    {% endfor %}
-</div>
-
-<!-- Personnel actions -->
-{% if other_actions %}
-<div class="card mb-8">
-    <div class="card-header">
-        <span class="card-title">Personnel Actions ({{ other_actions|length }})</span>
+  <form class="filters" role="search" onsubmit="return false">
+    <div class="field grow"><label for="aq">Find on this agenda</label><input id="aq" class="input" type="search" placeholder="Vendor, department, town, word" autocomplete="off"></div>
+    <div class="field"><label for="ashow">Show</label>
+      <select id="ashow" class="select">
+        <option value="">Every item</option>
+        <option value="money">Items with a dollar amount</option>
+        {% if summary.split %}<option value="split">Split votes only</option>{% endif %}
+        {% if summary.sole %}<option value="sole">Sole source only</option>{% endif %}
+        {% if summary.late %}<option value="late">Late items only</option>{% endif %}
+      </select>
     </div>
-    <div class="p-5">
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {% for a in other_actions %}
-            <div class="flex items-start gap-3 p-3 bg-slate-50 border border-slate-100 rounded-md">
-                <span class="badge flex-shrink-0 mt-0.5
-                    {% if a.action_type == 'confirmation' %}badge-confirmed
-                    {% elif a.action_type == 'nomination' %}badge-nomination
-                    {% elif a.action_type == 'resignation' %}badge-resignation
-                    {% else %}badge-withdrawn{% endif %}">
-                    {{ a.action_type }}
-                </span>
-                <div class="min-w-0">
-                    {% if a.person_name %}
-                    <div class="text-sm font-semibold">{{ a.person_name }}{% if a.person_city %}<span class="text-slate-400 font-normal">, {{ a.person_city }}</span>{% endif %}</div>
-                    {% endif %}
-                    {% if a.position_title %}
-                    <div class="text-xs text-slate-500 mt-0.5">{{ a.position_title }}</div>
-                    {% endif %}
-                    {% if a.description and not a.person_name %}
-                    <div class="text-xs text-slate-500">{{ a.description[:150] }}</div>
-                    {% endif %}
-                </div>
-            </div>
-            {% endfor %}
-        </div>
-    </div>
-</div>
-{% endif %}
+    <span class="count" id="acount" aria-live="polite"></span>
+  </form>
 
-<!-- Agenda items table -->
-<div class="card">
-    <div class="card-header">
-        <span class="card-title">Agenda Items{% if items %} ({{ items|length }}){% endif %}</span>
-    </div>
-    {% if not items %}
-    <div class="card-body">
-        <p class="text-sm text-slate-400">No agenda items recorded for this meeting.</p>
-    </div>
-    {% else %}
-    <div class="table-wrap">
-        <table class="data-table">
-            <thead>
-                <tr>
-                    <th style="width:55px;">#</th>
-                    <th class="hide-mobile">Department</th>
-                    <th>Description</th>
-                    <th class="hide-mobile">Vendor</th>
-                    <th class="text-right">Amount</th>
-                    <th class="text-center">Vote</th>
-                    <th style="width:40px;" class="hide-mobile"></th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for item in items %}
-                <tr class="{% if item.dissenting_votes %}row-contested{% endif %} clickable-row" onclick="window.location='/item/{{ item.id }}'">
-                    <td>
-                        <span class="font-mono text-xs font-bold text-slate-400">{{ item.item_number }}{{ item.sub_item or '' }}</span>
-                    </td>
-                    <td class="text-xs whitespace-nowrap hide-mobile">
-                        {% if item.department %}
-                        <a href="/department/{{ item.department|norm_dept|urlencode }}" onclick="event.stopPropagation()">{{ item.department|norm_dept }}</a>
-                        {% endif %}
-                        {% if item.item_type and item.item_type != 'other' %}
-                        <span class="badge badge-type ml-1">{{ item.item_type }}</span>
-                        {% endif %}
-                    </td>
-                    <td style="max-width:400px;">
-                        <a href="/item/{{ item.id }}" class="text-slate-800 font-normal no-underline hover:text-blue-600" onclick="event.stopPropagation()">
-                            <div class="text-[13px] leading-snug line-clamp-2">{{ item.description[:300] if item.description else '' }}</div>
-                        </a>
-                    </td>
-                    <td class="text-xs hide-mobile">
-                        {% if item.vendor %}
-                        <a href="/vendor/{{ item.vendor|urlencode }}" onclick="event.stopPropagation()">{{ item.vendor[:30] }}</a>
-                        {% endif %}
-                    </td>
-                    <td class="text-right font-mono text-sm font-bold text-slate-900 whitespace-nowrap">{{ item.amount|currency }}</td>
-                    <td class="text-center whitespace-nowrap">
-                        {% if item.outcome %}
-                        <span class="badge badge-{{ item.outcome }}">{{ item.outcome }}</span>
-                        {% endif %}
-                        {% if item.dissenting_votes %}
-                        <div class="dissent-tag mt-1 justify-center text-[10px]">
-                            <svg class="w-2.5 h-2.5" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clip-rule="evenodd"/></svg>
-                            {{ item.dissenting_votes|clean_dissenters }}
-                        </div>
-                        {% endif %}
-                    </td>
-                    <td class="hide-mobile">
-                        {% if item.pdf_filename %}
-                        <a href="{{ r2_base }}/{{ meeting.meeting_date }}/{{ item.pdf_filename }}" target="_blank" class="text-blue-600 hover:text-blue-800" onclick="event.stopPropagation()" title="View PDF">
-                            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 10v6m0 0l-3-3m3 3l3-3M6 20h12a2 2 0 002-2V8l-6-6H6a2 2 0 00-2 2v14a2 2 0 002 2z"/></svg>
-                        </a>
-                        {% endif %}
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
-    {% endif %}
-</div>
+  {% if summary.votes %}{{ ui.votes_legend() }}{% endif %}
 
-{% if orphan_pdfs %}
-<div class="card mt-6">
-    <div class="card-header">
-        <span class="card-title">Additional Documents ({{ orphan_pdfs|length }})</span>
-        <span class="text-xs text-slate-400">Items not yet parsed from agenda</span>
-    </div>
-    <div class="divide-y divide-slate-100">
-        {% for pdf in orphan_pdfs %}
-        <a href="{{ r2_base }}/{{ meeting.meeting_date }}/{{ pdf.filename }}" target="_blank" class="flex items-center justify-between px-5 py-3 hover:bg-blue-50 no-underline transition-colors">
-            <div class="flex items-center gap-3">
-                <span class="font-mono text-xs font-bold text-slate-400">#{{ pdf.item_number }}{{ pdf.sub_item or '' }}</span>
-                <span class="text-sm text-slate-700">{{ pdf.filename }}</span>
-            </div>
-            <svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 10v6m0 0l-3-3m3 3l3-3M6 20h12a2 2 0 002-2V8l-6-6H6a2 2 0 00-2 2v14a2 2 0 002 2z"/></svg>
-        </a>
+  {% if consent %}
+  <section class="part">
+    <div class="section-title"><h2>Consent calendar</h2><span class="tiny muted">{{ summary.consent }} items</span></div>
+    <p class="part-note">Routine items approved together in a single vote unless a councilor asks to pull one out for discussion.</p>
+    {{ agenda_table(consent, 'consent') }}
+  </section>
+  {% endif %}
+
+  {% if regular %}
+  <section class="part">
+    <div class="section-title"><h2>{{ 'Regular agenda' if consent else 'Agenda' }}</h2><span class="tiny muted">{{ summary['items'] - summary.consent }} items</span></div>
+    {% if consent %}<p class="part-note">Each item voted on separately, in agenda order.</p>{% endif %}
+    {{ agenda_table(regular, 'regular') }}
+  </section>
+  {% endif %}
+
+  {% if not consent and not regular %}<div class="empty">No agenda items are on file for this meeting.</div>{% endif %}
+
+  <div class="empty" id="anone" hidden>No items on this agenda match.</div>
+
+  {% if carried %}
+  <section>
+    <div class="section-title"><h2>Also voted on at this meeting</h2><span class="tiny muted">{{ carried|length }}</span></div>
+    <p class="part-note">Votes in the minutes that are not on this agenda. Most are items taken off the table from an earlier meeting; they are listed under their original item number.</p>
+    <div class="tbl-wrap">
+      <table class="tbl agenda">
+        <thead><tr><th>#</th><th>What it was</th><th>Vote</th></tr></thead>
+        <tbody>
+        {% for c in carried %}
+        {% set vr = votes.get(c.action.id) %}
+        <tr class="{{ 'flag' if c.split }}">
+          <td class="n">{{ c.action.item_number or '' }}{{ c.action.sub_item or '' }}</td>
+          <td class="desc">
+            {% if c.orig %}<a class="hl" href="/item/{{ c.orig.id }}">{% if c.orig.vendor %}<b>{{ c.orig.vendor.rstrip(".") }}.</b> {% endif %}{{ c.orig.description|item_title(140) }}</a>
+              <div class="meta">First on the {{ c.orig.meeting_date|short_date }} agenda{% if c.orig.amount %} &middot; <span class="num">{{ c.orig.amount|currency }}</span>{% endif %}</div>
+            {% else %}<span class="clamp-2">{{ c.action.description|replace('FAILED - ','')|replace('TABLED - ','') }}</span>{% endif %}
+          </td>
+          <td class="v">
+            <div class="vcell">{{ ui.votes(vr) }}{{ ui.tag(c.outcome) }}</div>
+            {% if c.split and vr %}<div class="who-no">No: {{ vr|selectattr('vote','equalto','no')|map(attribute='last')|join(', ') }}</div>{% endif %}
+          </td>
+        </tr>
         {% endfor %}
+        </tbody>
+      </table>
     </div>
-</div>
-{% endif %}
+  </section>
+  {% endif %}
 
+  {% if other_actions %}
+  <section>
+    <div class="section-title"><h2>Appointments and resignations</h2><a href="/nominations">All appointments &rarr;</a></div>
+    <details style="margin-top:10px">
+      <summary class="small" style="cursor:pointer;padding:8px 0">{{ other_actions|selectattr('action_type','equalto','confirmation')|list|length }} confirmations, {{ other_actions|selectattr('action_type','equalto','nomination')|list|length }} nominations, {{ other_actions|selectattr('action_type','equalto','resignation')|list|length }} resignations recorded in the minutes</summary>
+      <div class="tbl-wrap" style="margin-top:8px">
+        <table class="tbl tbl-compact">
+          <thead><tr><th>Action</th><th>Person</th><th>Position</th><th class="hide-sm">Town</th></tr></thead>
+          <tbody>
+          {% for a in other_actions %}
+            <tr>
+              <td>{{ ui.tag({'confirmation':'confirmed','nomination':'nominated'}.get(a.action_type, a.action_type)) }}</td>
+              <td class="nowrap" style="color:var(--ink);font-weight:600">{{ a.person_name or '' }}</td>
+              <td class="desc"><span class="clamp-2">{{ a.position_title or '' }}</span></td>
+              <td class="hide-sm">{{ a.person_city or '' }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </section>
+  {% endif %}
+
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  var q = document.getElementById('aq'), show = document.getElementById('ashow'),
+      count = document.getElementById('acount'), none = document.getElementById('anone');
+  var rows = Array.prototype.slice.call(document.querySelectorAll('.part tr.it'));
+  function run() {
+    var terms = q.value.toLowerCase().split(/\s+/).filter(Boolean), f = show.value, n = 0;
+    rows.forEach(function (r) {
+      var ok = (!f || r.dataset[f] === '1') && terms.every(function (t) { return r.dataset.q.indexOf(t) !== -1; });
+      r.hidden = !ok; if (ok) n++;
+    });
+    document.querySelectorAll('.part tr.grp').forEach(function (g) {
+      var el = g.nextElementSibling, any = false;
+      while (el && !el.hasAttribute('data-grp')) { if (!el.hidden) { any = true; break; } el = el.nextElementSibling; }
+      g.hidden = !any;
+    });
+    document.querySelectorAll('.part').forEach(function (p) {
+      p.hidden = !p.querySelector('tr.it:not([hidden])');
+    });
+    var active = terms.length || f;
+    count.textContent = active ? n + ' of ' + rows.length + ' items' : '';
+    none.hidden = !(active && n === 0);
+  }
+  q.addEventListener('input', run); show.addEventListener('change', run);
+})();
+</script>
 {% endblock %}

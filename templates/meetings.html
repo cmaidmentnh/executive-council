@@ -1,82 +1,100 @@
 {% extends "base.html" %}
-{% block title %}Meetings — NH Executive Council{% endblock %}
+{% import "_macros.html" as ui %}
+{% block title %}{% if current_year %}{{ current_year }} meetings{% else %}Every meeting{% endif %} — Granite State G&amp;C Tracker{% endblock %}
+{% block description %}Every New Hampshire Governor and Executive Council meeting{% if current_year %} in {{ current_year }}{% endif %}: agenda size, dollar value, split votes and links to each agenda.{% endblock %}
+
+{% block head %}
+<style>
+  .yearnav { display: flex; flex-wrap: wrap; gap: 4px; }
+  .yearnav a, .yearnav span { display: inline-grid; place-items: center; min-width: 54px; height: 34px; padding: 0 8px; border: 1px solid var(--rule-2); color: var(--ink); font: 600 13px var(--mono); }
+  .yearnav a:hover { border-color: var(--ink); text-decoration: none; }
+  .yearnav .cur { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .yearnav .all { font-family: var(--display); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; }
+  .yr { scroll-margin-top: 80px; }
+  .yr-sum { font-size: 14px; color: var(--muted); }
+  .yr-sum b { font-family: var(--mono); font-weight: 600; color: var(--ink); }
+  .mtbl td:first-child { width: 150px; }
+  .mtbl td.status { width: 150px; text-align: right; }
+  .mtbl .day { font-size: 12.5px; color: var(--faint); }
+  .mtbl .zero { color: var(--faint); }
+  .sm-only { display: none; }
+  @media (max-width: 720px) {
+    .sm-only { display: block; }
+    .mtbl td:first-child { width: auto; }
+    .mtbl td.status { width: auto; }
+  }
+</style>
+{% endblock %}
+
+{% block hero %}
+{% call ui.phead(current_year ~ " meetings" if current_year else "Meetings", crumbs=[("Meetings", "/meetings" if current_year else None)] + ([(current_year, None)] if current_year else []), lede="Every Governor and Council meeting on record. Votes appear once the Secretary of State posts the minutes, usually a few weeks after the meeting.") %}
+  <div class="phead-stats">
+    <div class="phead-stat"><b>{{ "{:,}".format(totals.meetings) }}</b><span>Meetings</span></div>
+    <div class="phead-stat"><b>{{ "{:,}".format(totals['items']) }}</b><span>Agenda items</span></div>
+    <div class="phead-stat"><b>{{ totals.value|currency }}</b><span>Dollar value</span></div>
+    <div class="phead-stat"><b style="color:#ff9c8f">{{ "{:,}".format(totals.split) }}</b><span>Split votes</span></div>
+  </div>
+{% endcall %}
+{% endblock %}
 
 {% block content %}
+<div class="wrap page stack">
 
-<div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
-    <div>
-        <h1 class="text-2xl font-extrabold text-slate-900 tracking-tight">Meetings</h1>
-        <p class="text-sm text-slate-500 mt-1">{{ "{:,}".format(total) }} meetings{% if current_year %} in {{ current_year }}{% endif %}</p>
+  <nav class="yearnav" aria-label="Years">
+    <a class="all {{ 'cur' if not current_year }}" href="/meetings">All</a>
+    {% for y in years %}
+      {% if current_year %}
+        <a class="{{ 'cur' if y == current_year }}" href="/meetings?year={{ y }}">{{ y }}</a>
+      {% else %}
+        <a href="#y{{ y }}">{{ y }}</a>
+      {% endif %}
+    {% endfor %}
+  </nav>
+
+  {% for g in groups %}
+  <section class="yr" id="y{{ g.year }}">
+    <div class="section-title">
+      <h2>{{ g.year }}</h2>
+      {% if not current_year %}<a href="/meetings?year={{ g.year }}">Only {{ g.year }} &rarr;</a>{% else %}<a href="/items?year={{ g.year }}&amp;sort=amount">Largest items &rarr;</a>{% endif %}
     </div>
-
-    <!-- Year filter -->
-    <div class="flex items-center gap-2 flex-wrap">
-        <a href="/meetings" class="btn {% if not current_year %}btn-primary{% else %}btn-outline{% endif %} btn-sm">All Years</a>
-        {% for y in years[:5] %}
-        <a href="/meetings?year={{ y.y }}" class="btn {% if current_year == y.y %}btn-primary{% else %}btn-outline{% endif %} btn-sm">{{ y.y }}</a>
+    <p class="yr-sum" style="margin:10px 0 12px"><b>{{ g.meetings|length }}</b> meetings &middot; <b>{{ "{:,}".format(g['items']) }}</b> items &middot; <b>{{ g.value|currency }}</b> on the agenda{% if g.split %} &middot; <b class="red">{{ g.split }}</b> split votes{% endif %}</p>
+    <div class="tbl-wrap">
+      <table class="tbl mtbl">
+        <thead><tr>
+          <th>Meeting</th>
+          <th class="num">Items</th>
+          <th class="num hide-sm">Dollar value</th>
+          <th class="num hide-sm">Late</th>
+          <th class="num hide-sm">Sole source</th>
+          <th class="right">Votes</th>
+        </tr></thead>
+        <tbody>
+        {% for m in g.meetings %}
+          <tr{% if m.contested %} class="flag"{% endif %}>
+            <td class="nowrap"><a href="/meeting/{{ m.id }}">{{ m.meeting_date|short_date }}</a>
+              {% if m.total_value %}<div class="day num sm-only">{{ m.total_value|currency }}</div>{% endif %}
+            </td>
+            <td class="num">{{ m.item_count }}</td>
+            <td class="num hide-sm">{{ m.total_value|currency if m.total_value else '' }}</td>
+            <td class="num hide-sm {{ 'zero' if not m.late }}">{{ m.late or '' }}</td>
+            <td class="num hide-sm {{ 'zero' if not m.sole }}">{{ m.sole or '' }}</td>
+            <td class="status nowrap">
+              {% if not m.votes %}
+                {% if m.meeting_date >= pending_cutoff %}<span class="tag tag-pending">Votes pending</span>
+                {% else %}<span class="tag tag-pending" title="No minutes with votes were found for this meeting">No vote record</span>{% endif %}
+              {% elif m.contested %}<span class="tag tag-contested">{{ m.contested }} split</span>
+              {% else %}<span class="tag tag-approved">Unanimous</span>{% endif %}
+            </td>
+          </tr>
         {% endfor %}
-        {% if years|length > 5 %}
-        <form action="/meetings" method="get" class="inline">
-            <select name="year" onchange="this.form.submit()" class="form-select text-xs py-1">
-                <option value="">More...</option>
-                {% for y in years[5:] %}
-                <option value="{{ y.y }}" {% if current_year == y.y %}selected{% endif %}>{{ y.y }}</option>
-                {% endfor %}
-            </select>
-        </form>
-        {% endif %}
+        </tbody>
+      </table>
     </div>
-</div>
+  </section>
+  {% else %}
+  <div class="empty">No meetings found.</div>
+  {% endfor %}
 
-<div class="card">
-    <div class="table-wrap">
-        <table class="data-table">
-            <thead>
-                <tr>
-                    <th>Date</th>
-                    <th class="text-right">Items</th>
-                    <th class="text-right">Value</th>
-                    <th class="text-right hide-mobile">Votes</th>
-                    <th class="text-right hide-mobile">PDFs</th>
-                    <th class="text-center">Status</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for m in meetings %}
-                <tr class="clickable-row" onclick="window.location='/meeting/{{ m.id }}'">
-                    <td>
-                        <a href="/meeting/{{ m.id }}" class="font-semibold">{{ m.meeting_date|short_date }}</a>
-                    </td>
-                    <td class="text-right font-mono text-sm text-slate-500">{{ m.item_count }}</td>
-                    <td class="text-right font-mono text-sm font-bold text-slate-900">{{ m.total_value|currency }}</td>
-                    <td class="text-right font-mono text-sm text-slate-500 hide-mobile">{{ m.votes }}</td>
-                    <td class="text-right font-mono text-sm text-slate-500 hide-mobile">{{ m.pdfs }}</td>
-                    <td class="text-center">
-                        {% if m.votes == 0 %}
-                        <span class="badge badge-withdrawn">pending</span>
-                        {% elif m.contested > 0 %}
-                        <span class="badge badge-denied">{{ m.contested }} contested</span>
-                        {% else %}
-                        <span class="text-xs text-slate-400">unanimous</span>
-                        {% endif %}
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
+  <p class="tiny muted">Dollar value is the sum of every dollar figure on the agenda. An amendment counts at its new contract total. "Split" counts votes where at least one councilor voted no.</p>
 </div>
-
-{% if total > per_page %}
-<div class="pagination">
-    {% if page > 1 %}
-    <a href="?year={{ current_year }}&page={{ page - 1 }}" class="page-btn">&larr; Previous</a>
-    {% endif %}
-    <span class="page-info">Page {{ page }} of {{ (total / per_page)|round(0, 'ceil')|int }}</span>
-    {% if page * per_page < total %}
-    <a href="?year={{ current_year }}&page={{ page + 1 }}" class="page-btn">Next &rarr;</a>
-    {% endif %}
-</div>
-{% endif %}
-
 {% endblock %}

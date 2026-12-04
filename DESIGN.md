@@ -22,7 +22,7 @@ The site no longer uses Tailwind. Every page uses `static/site.css` and the macr
 {% call ui.phead("Page title", crumbs=[("Councilors","/councilors"),("John Stephen",None)], lede="One sentence.") %}
   <div class="phead-stats">
     <div class="phead-stat"><b>4,831</b><span>Yes votes</span></div>
-    <div class="phead-stat alert"><b>58</b><span>No votes</span></div>
+    <div class="phead-stat hot"><b>58</b><span>No votes</span></div>
   </div>
   <div class="phead-actions"><a class="btn btn-light btn-sm" href="...">{{ ui.icon('download') }} CSV</a></div>
 {% endcall %}
@@ -41,7 +41,7 @@ The site no longer uses Tailwind. Every page uses `static/site.css` and the macr
 - Stat strip: `<div class="stats"><div class="stat"><div class="k">Label</div><div class="v">123</div></div>...</div>`
 - Table: `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>..</th><th class="num">Amount</th></tr></thead><tbody>..<td class="num">..</td></tbody></table></div>`. `.desc` for long text cells (use `<span class="clamp-2">` to clamp), `.hide-sm` hides a column on phones, `tr.flag` marks a row with a red left edge.
 - Filters bar: `<form class="filters"><div class="field grow"><label>Search</label><input class="input" ...></div><div class="field"><label>Year</label><select class="select">..</select></div><button class="btn">Apply</button></form>`
-- Tags: `ui.tag(outcome)` for approved/denied/tabled/withdrawn/confirmed/nominated. `ui.flags(item)` adds Late / Tabled / Sole source. Literal: `<span class="tag tag-contested">3 split</span>`.
+- Tags: `ui.tag(outcome)` for approved/denied/tabled/withdrawn/confirmed/nominated. `ui.flags(item, late_ok)` adds Late / Tabled / Sole source (pass `late_ok` from `_flag_trust(db, meeting_id)[0]`; late flags are unreliable on some agendas). Literal: `<span class="tag tag-contested">3 split</span>`.
 - Party square: `ui.party('R')`.
 - Vote squares (one per councilor, District 1 to 5): `ui.votes(vote_map[action_id])` and `ui.votes_legend()`. Build the map in the route with `vote_map(db, action_ids)`.
 - Full ballot for one vote (item page): `<div class="ballot"><div class="no"><div class="who">Name</div><div class="tiny muted">District 4</div><div class="how">No</div></div>...</div>` (class `no` / `abstain` / none for yes).
@@ -56,7 +56,7 @@ The site no longer uses Tailwind. Every page uses `static/site.css` and the macr
 - Empty: `<div class="empty">No items match.</div>`; alerts: `.alert`, `.alert.ok`, `.alert.info`.
 
 ## Backend helpers (app.py)
-`vote_map(db, action_ids)`, `action_for_item(db, item)`, `term_tallies(db)`, `agreement_matrix(db)`,
+`vote_map(db, action_ids)`, `action_for_item(db, item)` (handles zero-padded numbers like "06" and block votes), `_flag_trust(db, meeting_id)`, `_outcome(action)`, `term_tallies(db)`, `agreement_matrix(db)`,
 `CURRENT_TERM_START`. Data gotchas: `council_actions` joins agenda items on
 `(meeting_id, item_number, COALESCE(sub_item,''))`; an amendment's `amount` is the new contract
 total, not the increase; `outcome='denied'` rows whose description starts "TABLED -" are tablings.

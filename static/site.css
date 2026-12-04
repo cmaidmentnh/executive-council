@@ -159,7 +159,7 @@ p { margin: 0 0 1em; }
 .phead-stat { padding: 16px 28px 0 0; margin-right: 28px; }
 .phead-stat b { display: block; font: 600 22px/1.1 var(--mono); color: #fff; letter-spacing: -0.03em; }
 .phead-stat span { font: 700 10.5px var(--display); letter-spacing: 0.14em; text-transform: uppercase; color: #9fabbe; }
-.phead-stat.alert b { color: #ff9c8f; }
+.phead-stat.hot b { color: #ff9c8f; }
 .phead-actions { margin-top: 20px; display: flex; gap: 10px; flex-wrap: wrap; }
 
 /* ---------- Eyebrow / section titles ---------- */

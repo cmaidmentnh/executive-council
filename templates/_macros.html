@@ -24,8 +24,8 @@
 <div class="votes-legend"><span><span class="votes"><i></i></span>Yes</span><span><span class="votes"><i class="no"></i></span>No</span><span><span class="votes"><i class="abstain"></i></span>Abstain</span><span class="faint">Squares run District 1 to 5</span></div>
 {%- endmacro %}
 
-{% macro flags(item) -%}
-{%- if item.is_late_item %} <span class="tag tag-late">Late</span>{% endif -%}
+{% macro flags(item, late_ok=True) -%}
+{%- if item.is_late_item and late_ok %} <span class="tag tag-late">Late</span>{% endif -%}
 {%- if item.is_tabled %} <span class="tag tag-tabled">Tabled</span>{% endif -%}
 {%- if item.description and 'sole source' in item.description|lower %} <span class="tag tag-sole">Sole source</span>{% endif -%}
 {%- endmacro %}
