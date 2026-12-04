@@ -27,7 +27,10 @@ from pathlib import Path
 
 import pdfplumber
 
-DB_PATH = Path(__file__).parent / "executive_council.db"
+import vote_rules
+
+import os
+DB_PATH = Path(os.environ.get("EC_DB") or Path(__file__).parent / "executive_council.db")
 DOWNLOAD_DIR = Path(__file__).parent / "downloads"
 
 # Regex for a councilor name: one or more capitalized words (handles "Liot Hill", "St. Hilaire", "Van Ostern")
@@ -47,6 +50,19 @@ DISSENT_RE = re.compile(
 
 # Abstention pattern
 ABSTAIN_RE = re.compile(r'Councilor\s+(\w+)\s+abstaining', re.IGNORECASE)
+
+
+def is_item_header(line, prev_line=''):
+    """True if a Minutes line starting with "#12" begins a new item. PDF lines wrap, so
+    "... voted to table item" / "#53 above." is a reference inside the previous item, not a header."""
+    if not re.match(r'^#(?:\d+[A-Z]?|[A-Z])\.?(?:\s|$)', line):
+        return False
+    if re.search(r'\b(?:items?|Items?|and|&|nos?\.?)\s*$|[,(]\s*$', prev_line or ''):
+        return False
+    rest = re.sub(r'^#\S+\s*', '', line)
+    if re.match(r'(?:[a-z(),&]|-\s*which\b|[-\u2013\u2014]\s*which\b)', rest):
+        return False
+    return True
 
 # Alias lookup cache (loaded once)
 _ALIAS_MAP = None  # alias_lower -> councilor_id
@@ -90,6 +106,10 @@ def get_conn():
 def ensure_schema():
     conn = get_conn()
     c = conn.cursor()
+    cols = {r[1] for r in c.execute("PRAGMA table_info(council_actions)")}
+    for col in ("absent", "tabled_at"):
+        if cols and col not in cols:
+            c.execute(f"ALTER TABLE council_actions ADD COLUMN {col} TEXT")
 
     # Comprehensive actions table — one row per council action
     c.execute("""CREATE TABLE IF NOT EXISTS council_actions (
@@ -147,7 +167,12 @@ def find_minutes_files(date_filter=None):
                      FROM meeting_downloads md JOIN meetings m ON md.meeting_id = m.id
                      WHERE md.doc_type = 'minutes' ORDER BY m.meeting_date DESC""")
 
-    results = c.fetchall()
+    results = []
+    for mid, fp, d in c.fetchall():
+        local = DOWNLOAD_DIR / d / f"minutes_{d}.pdf"
+        if (not fp or not Path(fp).exists()) and local.exists():
+            fp = str(local)  # stored path is from another machine
+        results.append((mid, fp, d))
     conn.close()
     return results
 
@@ -190,6 +215,7 @@ def parse_minutes(text, meeting_id, meeting_date):
     current_dept = ''
     consent_motion_by = None
     consent_seconded_by = None
+    consent_parent = None  # number of the consent section ("#1 MOP 150 ...") lettered items belong to
 
     i = 0
     while i < len(lines):
@@ -230,7 +256,7 @@ def parse_minutes(text, meeting_id, meeting_date):
                 i += 1
             continue
 
-        if 'CONSENT CALENDAR' in line.upper():
+        if line.upper().startswith('CONSENT CALENDAR'):  # heading only; item text can say "removed from the consent calendar"
             current_section = 'consent'
             i += 1
             continue
@@ -263,6 +289,8 @@ def parse_minutes(text, meeting_id, meeting_date):
                         continue
                     if nl == '*':
                         break
+                    if nl.upper().startswith(('CONSENT CALENDAR', 'REGULAR AGENDA')) or nl.startswith('#'):
+                        break  # next section or item: never part of this block
                     if re.search(r'[-–—]\s*RSA\s+\d', nl):
                         break
                     block_lines.append(nl)
@@ -323,6 +351,8 @@ def parse_minutes(text, meeting_id, meeting_date):
                         continue
                     if nl == '*':
                         break
+                    if nl.upper().startswith(('CONSENT CALENDAR', 'REGULAR AGENDA')) or nl.startswith('#'):
+                        break  # next section or item: never part of this block
                     # Stop if we hit another RSA line or section header
                     if re.search(r'[-–—]\s*RSA\s+\d', nl) and j > i:
                         break
@@ -333,7 +363,7 @@ def parse_minutes(text, meeting_id, meeting_date):
                     if nl.startswith('Next regular') or nl.startswith('The Honorable Board') or nl.startswith('Honorable Board'):
                         break
                     # Stop if we hit an item number (#1, #A, etc.)
-                    if re.match(r'^#\d+|^#[A-Z]\.?\s', nl):
+                    if is_item_header(nl, lines[j - 1].strip() if j > 0 else ''):
                         break
                     # Stop if we hit a department header (ALL CAPS, >10 chars)
                     if re.match(r'^[A-Z][A-Z\s,&.\'-]+$', nl) and len(nl) > 15:
@@ -412,6 +442,8 @@ def parse_minutes(text, meeting_id, meeting_date):
                         continue
                     if nl == '*':
                         break
+                    if nl.upper().startswith(('CONSENT CALENDAR', 'REGULAR AGENDA')) or nl.startswith('#'):
+                        break  # next section or item: never part of this block
                     if re.search(r'[-–—]\s*RSA\s+\d', nl):
                         break
                     if nl in ('RESIGNATIONS', 'NOMINATIONS', 'CONFIRMATIONS') or nl.startswith('NOMINATION'):
@@ -474,16 +506,34 @@ def parse_minutes(text, meeting_id, meeting_date):
                 continue
 
         # === ITEM VOTES (#N lines or #A letter-based items) ===
-        item_match = re.match(r'^#(\d+)([A-Z])?\.?\s+(.*)', line)
+        prev_line = lines[i - 1].strip() if i > 0 else ''
+        if 'REGULAR AGENDA' in line.upper() or 'LATE ITEMS' in line.upper():
+            consent_parent = None
+        # Consent calendar section heading: "#1 MOP 150, I, B (1): Expenditure Approvals". Its lettered
+        # items (#A., #B. ...) are items 1A, 1B ...; the heading itself is not a vote.
+        mop = re.match(r'^#(\d+)\s+(?:MOP|RSA|CONSENT CALENDAR)\b', line, re.I)
+        if mop:
+            consent_parent = mop.group(1)
+            i += 1
+            continue
+        item_match = re.match(r'^#(\d+)([A-Z])?\.?\s+(.*)', line) if is_item_header(line, prev_line) else None
+        if item_match:
+            consent_parent = None
         # Also match letter-based items like "#A." used in special meetings
         letter_item_match = None
         if not item_match:
-            letter_item_match = re.match(r'^#([A-Z])\.?\s+(.*)', line)
+            letter_item_match = re.match(r'^#([A-Z])\.?\s+(.*)', line) if is_item_header(line, prev_line) else None
+            if not letter_item_match and consent_parent:  # 2023+ minutes letter consent items without '#'
+                letter_item_match = re.match(r'^([A-Z])\.\s+([A-Z].*)', line)
         if item_match or letter_item_match:
             if item_match:
                 item_num = item_match.group(1)
                 sub_item = item_match.group(2)
                 rest = item_match.group(3)
+            elif consent_parent:
+                item_num = consent_parent
+                sub_item = letter_item_match.group(1)
+                rest = letter_item_match.group(2)
             else:
                 item_num = letter_item_match.group(1)
                 sub_item = None
@@ -494,10 +544,14 @@ def parse_minutes(text, meeting_id, meeting_date):
             j = i + 1
             while j < len(lines):
                 nl = lines[j].strip()
-                if re.match(r'^#\d+', nl) or re.match(r'^#[A-Z]\.?\s', nl):
+                if is_item_header(nl, lines[j - 1].strip()):
                     break
+                if consent_parent and re.match(r'^[A-Z]\.\s+[A-Z]', nl):
+                    break  # next lettered consent item
                 if nl == '*':
                     break
+                if nl.upper().startswith(('CONSENT CALENDAR', 'REGULAR AGENDA')) or nl.startswith('#'):
+                    break  # next section or item: never part of this block
                 if not nl:
                     j += 1
                     continue
@@ -673,6 +727,57 @@ def parse_item_vote(item_num, sub_item, text, default_motion_by=None, default_se
     return action
 
 
+def seated_names(conn, date):
+    """({surname_lower: surname}, {alias_lower: surname}) for councilors seated on `date`."""
+    rows = conn.execute("""SELECT id, name FROM councilors WHERE start_date <= ?
+                           AND (end_date IS NULL OR end_date > ?)""", (date, date)).fetchall()
+    ids = {cid: (n.split(" ", 1)[1] if " " in n else n) for cid, n in rows}
+    seated = {v.lower(): v for v in ids.values()}
+    aliases = {}
+    for cid, alias in conn.execute("SELECT councilor_id, alias FROM councilor_aliases").fetchall():
+        if cid in ids:
+            aliases[alias.lower()] = ids[cid]
+    return seated, aliases
+
+
+MONTHS = {m: i for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july",
+                                      "august", "september", "october", "november", "december"], 1)}
+
+
+def tabled_at(text, meeting_date=None):
+    """Date of the earlier meeting a previously tabled item came from, if the text says."""
+    t = re.sub(r"\s+", " ", text or "")
+    # 2024+ format: "... On August 19, 2026: The Governor and Council ... voted to table item #11 above."
+    dated = []
+    for m in re.finditer(r"\bOn ([A-Z][a-z]+) (\d{1,2}),? (\d{4}):", t):
+        if m.group(1).lower() in MONTHS:
+            dated.append(f"{m.group(3)}-{MONTHS[m.group(1).lower()]:02d}-{int(m.group(2)):02d}")
+    if dated and re.search(r"\btabled?\b", t, re.I):
+        first = min(dated)
+        if not meeting_date or first < meeting_date:
+            return first
+    m = re.search(r"(?:originally |previously )?tabled (?:at|on) (?:the )?(?:G&C (?:meeting )?(?:of )?)?"
+                  r"([A-Z][a-z]+) (\d{1,2}),? (\d{4})", t)
+    if m and m.group(1).lower() in MONTHS:
+        return f"{m.group(3)}-{MONTHS[m.group(1).lower()]:02d}-{int(m.group(2)):02d}"
+    m = re.search(r"Tabled at G&C Meeting (\d{1,2})/(\d{1,2})/(\d{2,4})", t)
+    if m:
+        y = int(m.group(3)); y = y + 2000 if y < 100 else y
+        return f"{y}-{int(m.group(1)):02d}-{int(m.group(2)):02d}"
+    return None
+
+
+def apply_vote_rules(a, seated, aliases, meeting_date=None):
+    """Outcome and each councilor's position from the item's Minutes text (see vote_rules.py)."""
+    out, v, _unknown = vote_rules.analyze(a.get('raw_text') or a.get('description') or '', seated, aliases)
+    if out != 'split':
+        a['outcome'] = out
+        a['dissenting_votes'] = ', '.join(sorted(s for s, x in v.items() if x == 'no')) or None
+        a['abstaining'] = ', '.join(sorted(s for s, x in v.items() if x == 'abstain')) or None
+        a['absent'] = ', '.join(sorted(s for s, x in v.items() if x == 'absent')) or None
+    a['tabled_at'] = tabled_at(a.get('raw_text'), meeting_date)
+
+
 def save_actions(actions, meeting_id, meeting_date, conn):
     """Save parsed actions to the database, resolving councilor IDs.
     Idempotent: deletes existing actions for this meeting before inserting."""
@@ -680,8 +785,13 @@ def save_actions(actions, meeting_id, meeting_date, conn):
     # Delete existing actions for this meeting to prevent duplicates on re-parse
     c.execute("DELETE FROM councilor_votes WHERE vote_outcome_id IN (SELECT id FROM council_actions WHERE meeting_id = ?)", (meeting_id,))
     c.execute("DELETE FROM council_actions WHERE meeting_id = ?", (meeting_id,))
+    seated, aliases = seated_names(conn, meeting_date)
     saved = 0
     for a in actions:
+        if a.get('action_type') == 'vote':
+            if vote_rules.is_fragment(a.get('raw_text')):
+                continue  # "from the table - which was tabled at ..." left over from a removal motion
+            apply_vote_rules(a, seated, aliases, meeting_date)
         # Resolve councilor IDs
         motion_by_id = resolve_councilor(a.get('motion_by'), conn, meeting_date)
         seconded_by_id = resolve_councilor(a.get('seconded_by'), conn, meeting_date)
@@ -693,8 +803,9 @@ def save_actions(actions, meeting_id, meeting_date, conn):
                  outcome, motion_by, motion_by_id, seconded_by, seconded_by_id,
                  description, person_name,
                  person_city, position_title, rsa_reference, effective_date,
-                 term_end, salary, department, dissenting_votes, abstaining, raw_text)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 term_end, salary, department, dissenting_votes, abstaining, raw_text,
+                 absent, tabled_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (meeting_id, meeting_date,
                  a.get('action_type'), a.get('item_number'), a.get('sub_item'),
                  a.get('outcome'), a.get('motion_by'), motion_by_id,
@@ -703,7 +814,7 @@ def save_actions(actions, meeting_id, meeting_date, conn):
                  a.get('position_title'), a.get('rsa_reference'), a.get('effective_date'),
                  a.get('term_end'), a.get('salary'), a.get('department'),
                  a.get('dissenting_votes'), a.get('abstaining'),
-                 a.get('raw_text', '')[:2000]))
+                 a.get('raw_text', '')[:20000], a.get('absent'), a.get('tabled_at')))
             saved += 1
 
             # Insert per-councilor vote records for contested votes
@@ -727,6 +838,28 @@ def save_actions(actions, meeting_id, meeting_date, conn):
             pass  # skip duplicates
     conn.commit()
     return saved
+
+
+def reapply_stored(conn, meeting_id, meeting_date):
+    """Re-read outcome and votes from the stored text of a meeting's vote actions (no PDF needed)."""
+    seated, aliases = seated_names(conn, meeting_date)
+    c = conn.cursor()
+    n = 0
+    for aid, raw, desc in c.execute("""SELECT id, raw_text, description FROM council_actions
+                                       WHERE meeting_id = ? AND action_type = 'vote'""", (meeting_id,)).fetchall():
+        if vote_rules.is_fragment(raw):
+            c.execute("DELETE FROM council_actions WHERE id = ?", (aid,))
+            continue
+        a = {'raw_text': raw, 'description': desc, 'outcome': None}
+        apply_vote_rules(a, seated, aliases, meeting_date)
+        if a['outcome']:
+            c.execute("""UPDATE council_actions SET outcome = COALESCE(?, outcome), dissenting_votes = ?,
+                         abstaining = ?, absent = ?, tabled_at = ? WHERE id = ?""",
+                      (a['outcome'] if a['outcome'] != 'split' else None, a.get('dissenting_votes'),
+                       a.get('abstaining'), a.get('absent'), a['tabled_at'], aid))
+            n += 1
+    conn.commit()
+    return n
 
 
 def show_stats():
@@ -791,6 +924,16 @@ def main():
         if sys.argv[1] == '--stats':
             show_stats()
             return
+        elif sys.argv[1] == '--reapply-stored':
+            conn = get_conn()
+            q = "SELECT DISTINCT meeting_id, meeting_date FROM council_actions WHERE action_type = 'vote'"
+            args = ()
+            if len(sys.argv) > 2:
+                q += " AND meeting_date = ?"; args = (sys.argv[2],)
+            for mid, d in conn.execute(q, args).fetchall():
+                reapply_stored(conn, mid, d)
+            conn.close()
+            return
         elif sys.argv[1] == '--date':
             date_filter = sys.argv[2] if len(sys.argv) > 2 else None
             files = find_minutes_files(date_filter)
@@ -819,6 +962,14 @@ def main():
             continue
 
         actions = parse_minutes(text, meeting_id, meeting_date)
+        new_votes = sum(1 for a in actions if a.get('action_type') == 'vote')
+        old_votes = conn.execute("SELECT COUNT(*) FROM council_actions WHERE meeting_id = ? AND action_type = 'vote'",
+                                 (meeting_id,)).fetchone()[0]
+        if old_votes and new_votes < 0.7 * old_votes and '--force' not in sys.argv:
+            # scanned PDF without OCR text, or a layout the parser can't read: keep what we have
+            print(f"  {meeting_date}: kept existing ({new_votes} votes parsed vs {old_votes} stored)")
+            reapply_stored(conn, meeting_id, meeting_date)
+            continue
         saved = save_actions(actions, meeting_id, meeting_date, conn)
         total_actions += saved
 

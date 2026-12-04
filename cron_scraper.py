@@ -18,7 +18,7 @@ import sqlite3
 import sys
 import time
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -473,12 +473,13 @@ def update_minutes_and_votes():
         c.close()
         for (d,) in new:
             subprocess.run([py, str(here / "parse_minutes.py"), "--date", d], check=True, timeout=600)
-        if new:
-            first = min(d for (d,) in new)
-            subprocess.run([py, str(here / "build_vote_records.py"), "--from", first], check=True, timeout=600)
-            log.info(f"Minutes: parsed {len(new)} new ({', '.join(d for (d,) in new)})")
-        else:
-            log.info("Minutes: nothing new")
+        log.info(f"Minutes: parsed {len(new)} new ({', '.join(d for (d,) in new)})" if new else "Minutes: nothing new")
+        # Agenda items the page scrape lost (consent sub-items, late items, tabled items listed again):
+        # filled from item documents and the Minutes for the last 120 days.
+        subprocess.run([py, str(here / "rebuild_items_from_docs.py"), "--recent"], check=True, timeout=1800)
+        # Votes for the same window; a meeting's votes_updated_at only moves if its votes changed.
+        since = (datetime.now() - timedelta(days=120)).strftime('%Y-%m-%d')
+        subprocess.run([py, str(here / "build_vote_records.py"), "--from", since], check=True, timeout=900)
     except Exception as e:
         log.error(f"Minutes update failed: {e}")
     try:

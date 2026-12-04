@@ -459,15 +459,21 @@ def _best_action(item, actions):
     """Pick the vote action for one agenda item from a meeting's vote actions.
     Returns (action, is_block_vote) or (None, False)."""
     num, sub = _num(item["item_number"]), item["sub_item"] or ""
+    home = item["meeting_id"]
     exact = [a for a in actions if _num(a["item_number"]) == num and (a["sub_item"] or "") == sub]
     if exact:
         scored = [(_match_sim(item["description"], a["description"]), a) for a in exact]
-        if len(scored) == 1:
-            s, a = scored[0]
-            return (a, False) if (s is None or s >= 0.3) else (None, False)
-        scored.sort(key=lambda t: -1 if t[0] is None else t[0], reverse=True)
-        s, a = scored[0]
-        return (a, False) if (s is None or s >= 0.3) else (None, False)
+        # a later meeting's decision on this (tabled) item must clearly be about it
+        ok = [(s, a) for s, a in scored if (s is not None and s >= 0.3) or (s is None and a["meeting_id"] == home)]
+        own = [a for _, a in scored if a["meeting_id"] == home]
+        if not ok and len(own) == 1 and (num, sub) not in getattr(actions, "dup_nums", {(num, sub)}):
+            ok = [(None, own[0])]  # the only vote on this number at this meeting: same item, however it's worded
+        if not ok:
+            return None, False
+        later = [(s, a) for s, a in ok if a["meeting_id"] != home]
+        if later:  # the most recent decision is the item's final outcome
+            return max(later, key=lambda t: (t[1]["meeting_date"], t[0] or 0))[1], False
+        return max(ok, key=lambda t: -1 if t[0] is None else t[0])[1], False
     if sub:
         block = [a for a in actions if _num(a["item_number"]) == num and not (a["sub_item"] or "")]
         if block:
@@ -476,8 +482,23 @@ def _best_action(item, actions):
 
 
 def _meeting_vote_actions(db, meeting_id):
-    return db.execute("""SELECT * FROM council_actions WHERE meeting_id = ? AND action_type = 'vote'
-                         ORDER BY id""", (meeting_id,)).fetchall()
+    """Vote actions for a meeting's items: its own, plus later meetings' decisions on items tabled
+    here (council_actions.tabled_at = this meeting's date)."""
+    rows = _ActionList(db.execute("""SELECT * FROM council_actions WHERE action_type = 'vote' AND (meeting_id = ?
+                           OR tabled_at = (SELECT meeting_date FROM meetings WHERE id = ?))
+                         ORDER BY meeting_date, id""", (meeting_id, meeting_id)).fetchall())
+    # agenda numbers used by more than one item here: a lone vote can't be assumed to be either's
+    seen, dup = set(), set()
+    for r in db.execute("SELECT item_number, sub_item FROM agenda_items WHERE meeting_id = ?", (meeting_id,)):
+        k = (_num(r[0]), r[1] or "")
+        (dup if k in seen else seen).add(k)
+    rows.dup_nums = dup
+    return rows
+
+
+class _ActionList(list):
+    """A meeting's vote actions, plus .dup_nums (agenda numbers that repeat at the meeting)."""
+    dup_nums = frozenset()
 
 
 def _agenda_order_sql(alias="ai"):
@@ -676,6 +697,14 @@ def item_detail(item_id):
         FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
         WHERE ai.id = ?""", (item_id,)).fetchone()
     if not item:
+        # a tabled item that a later agenda listed again was folded into its original listing
+        try:
+            r = db.execute("SELECT new_id FROM item_redirects WHERE old_id = ?", (item_id,)).fetchone()
+        except sqlite3.OperationalError:
+            r = None
+        db.close()
+        if r:
+            return redirect(f"/item/{r[0]}", code=301)
         abort(404)
     item = dict(item)
     late_ok, consent_ok = _flag_trust(db, item['meeting_id'])
@@ -694,23 +723,33 @@ def item_detail(item_id):
     # Every vote on this item: the one at its own meeting, then any later meeting where it
     # came back off the table (recorded there under its original item number).
     rounds = []
-    action, block = _best_action(item, _meeting_vote_actions(db, item['meeting_id']))
+    all_acts = _meeting_vote_actions(db, item['meeting_id'])
+    own_acts = _ActionList(a for a in all_acts if a['meeting_id'] == item['meeting_id'])
+    own_acts.dup_nums = all_acts.dup_nums
+    action, block = _best_action(item, own_acts)
+    seen_ids = set()
     if action:
+        seen_ids.add(action['id'])
         rounds.append({'action': action, 'outcome': _outcome(action), 'block': block,
                        'date': mdate, 'meeting_id': item['meeting_id'], 'ballot': ballot(action['id'])})
     num = _num(item['item_number'])
+    linked = {a['id'] for a in all_acts if a['meeting_id'] != item['meeting_id']
+              and _num(a['item_number']) == num and (a['sub_item'] or '') == (item['sub_item'] or '')}
     for a in db.execute("""
             SELECT ca.* FROM council_actions ca
             WHERE ca.action_type = 'vote' AND LTRIM(ca.item_number, '0') = ?
               AND ca.meeting_date > ? AND ca.meeting_date <= DATE(?, '+730 days')
             ORDER BY ca.meeting_date, ca.id""", (num, mdate, mdate)).fetchall():
-        s = _match_sim(item['description'], a['description']) or 0
-        if s < 0.6:
+        if a['id'] in seen_ids:
             continue
+        s = _match_sim(item['description'], a['description']) or 0
+        if s < 0.6 and a['id'] not in linked:  # the Minutes say it was tabled at this item's meeting
+            continue
+        seen_ids.add(a['id'])
         own = db.execute("""SELECT description FROM agenda_items WHERE meeting_id = ?
                             AND LTRIM(item_number, '0') = ? AND COALESCE(sub_item, '') = COALESCE(?, '')""",
                          (a['meeting_id'], num, a['sub_item'])).fetchall()
-        if any((_match_sim(o['description'], a['description']) or 0) >= s for o in own):
+        if a['id'] not in linked and any((_match_sim(o['description'], a['description']) or 0) >= s for o in own):
             continue
         rounds.append({'action': a, 'outcome': _outcome(a), 'block': False,
                        'date': a['meeting_date'], 'meeting_id': a['meeting_id'], 'ballot': ballot(a['id'])})
@@ -2430,9 +2469,25 @@ def vote_records_for_items(db, items, only_voted=False, desc_chars=None, used_ac
             "voted_no": [r["name"] for r in rows if r["vote"] == "no"],
             "abstained": [r["name"] for r in rows if r["vote"] == "abstain"],
             "votes_updated_at": it["votes_updated_at"] if action else None,
+            "decided_on": action["meeting_date"] if action else None,
             "source": "agenda",
+            "item_text_from": it["item_source"] or "agenda",  # 'minutes'/'document' when the agenda scrape missed it
         })
     return out
+
+
+def _decided_elsewhere(db, action):
+    """True if this action decides an item from an earlier meeting (shown with that item instead)."""
+    if not action["tabled_at"]:
+        return False
+    for it in db.execute("""SELECT ai.id, ai.meeting_id, ai.item_number, ai.sub_item, ai.description
+                            FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+                            WHERE m.meeting_date = ?""", (action["tabled_at"],)).fetchall():
+        if _num(it["item_number"]) == _num(action["item_number"]) and (it["sub_item"] or "") == (action["sub_item"] or ""):
+            s = _match_sim(it["description"], action["description"])
+            if s is not None and s >= 0.3:
+                return True
+    return False
 
 
 def meeting_vote_records(db, meeting_id, only_voted=False, num=None, sub=None, desc_chars=None):
@@ -2442,12 +2497,18 @@ def meeting_vote_records(db, meeting_id, only_voted=False, num=None, sub=None, d
                           WHERE ai.meeting_id = ? ORDER BY {_agenda_order_sql()}""", (meeting_id,)).fetchall()
     used = set()
     vote_records_for_items(db, rows, used_actions=used)  # which actions belong to an agenda item
+    # an item decided at a later meeting: its own earlier tabling vote here is history, not another item
+    acts_here = _meeting_vote_actions(db, meeting_id)
+    later_ids = {a["id"] for a in acts_here if a["meeting_id"] != meeting_id and a["id"] in used}
+    superseded_keys = {(_num(a["item_number"]), a["sub_item"] or "") for a in acts_here if a["id"] in later_ids}
     if num is not None:
         rows = [r for r in rows if _num(r["item_number"]) == _num(num)
                 and (not sub or (r["sub_item"] or "").upper() == sub.upper())]
     out = vote_records_for_items(db, rows, only_voted=only_voted, desc_chars=desc_chars)
     m = db.execute("SELECT meeting_date, votes_updated_at FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
-    orphans = [a for a in _meeting_vote_actions(db, meeting_id) if a["id"] not in used
+    orphans = [a for a in acts_here if a["id"] not in used
+               and a["meeting_id"] == meeting_id and not _decided_elsewhere(db, a)
+               and (_num(a["item_number"]), a["sub_item"] or "") not in superseded_keys
                and a["outcome"] in ("approved", "denied", "tabled", "withdrawn")
                and (num is None or (_num(a["item_number"]) == _num(num)
                                     and (not sub or (a["sub_item"] or "").upper() == sub.upper())))]
@@ -2466,13 +2527,13 @@ def meeting_vote_records(db, meeting_id, only_voted=False, num=None, sub=None, d
             "consent_calendar": None, "description": desc, "outcome": _outcome(a), "block_vote": False,
             "votes": rows_v, "voted_no": [r["name"] for r in rows_v if r["vote"] == "no"],
             "abstained": [r["name"] for r in rows_v if r["vote"] == "abstain"],
-            "votes_updated_at": m["votes_updated_at"], "source": "minutes_only",
+            "votes_updated_at": m["votes_updated_at"], "decided_on": a["meeting_date"], "source": "minutes_only",
         })
     return out
 
 
 _ITEM_COLS = """ai.id, ai.meeting_id, ai.item_number, ai.sub_item, ai.department, ai.vendor, ai.vendor_city,
-                ai.amount, ai.item_type, ai.is_consent_calendar, ai.description,
+                ai.amount, ai.item_type, ai.is_consent_calendar, ai.description, ai.source AS item_source,
                 m.meeting_date, m.votes_updated_at"""
 
 
@@ -2539,7 +2600,10 @@ def api_votes():
     body["note"] = ("Votes come from the official minutes. Each councilor is yes, no or abstain; "
                     "absences are not recorded. An amendment's amount is the new contract total. "
                     "source='minutes_only' marks a vote in the minutes whose agenda item we don't have "
-                    "(no vendor or amount).")
+                    "(no vendor or amount). item_text_from='minutes' or 'document' marks an agenda item the page "
+                    "scrape missed, worded from the minutes or the item's own document. decided_on is the meeting "
+                    "that decided the item, later than meeting_date when it was tabled first. A failed motion to "
+                    "take a tabled item off the table is recorded as votes for or against keeping it tabled.")
     resp = jsonify(body)
     resp.headers["Access-Control-Allow-Origin"] = "*"
     return resp

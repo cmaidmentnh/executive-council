@@ -326,6 +326,7 @@ def parse_meeting_page(page_text, page_html):
     """
     items = []
     lines = page_text.split('\n')
+    current_parent = ''
 
     current_section = ''
     current_department = ''
@@ -383,6 +384,7 @@ def parse_meeting_page(page_text, page_html):
             item_suffix = item_match.group(2) or ''
             item_text = item_match.group(3).strip()
 
+            current_parent = item_num  # consent sub-items (A., B., ...) belong to this number
             # Check if this is a MOP section header (consent calendar categories)
             if item_text.startswith('MOP ') or item_text.startswith('RSA '):
                 current_section = item_text
@@ -560,7 +562,7 @@ def parse_meeting_page(page_text, page_html):
             item_type = classify_item(full_desc, current_section)
 
             items.append({
-                'item_number': '',  # Will be set to parent item number
+                'item_number': current_parent,  # the "#4 MOP 150 ..." header above it
                 'sub_item': sub_letter,
                 'section': current_section,
                 'department': current_department,

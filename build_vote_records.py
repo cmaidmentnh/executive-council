@@ -6,8 +6,9 @@ council_actions, which parse_minutes.py fills from the Minutes PDFs.
 Rule (matches the rows built for 2012 through 2026-02-11):
   - only action_type = 'vote' with outcome approved / denied / tabled / withdrawn
   - every councilor seated on the meeting date gets a row
-  - 'no' if their surname is in dissenting_votes, 'abstain' if in abstaining,
-    otherwise 'yes'; dissenting_votes = 'ALL' means every councilor voted no
+  - 'no' if their surname is in dissenting_votes, 'abstain' if in abstaining (recusals included),
+    'absent' if in absent (only when a roll call says so), otherwise 'yes';
+    dissenting_votes = 'ALL' means every councilor voted no
 
 Each meeting also gets votes_hash (a fingerprint of its outcomes and votes) and
 votes_updated_at (UTC, ISO 8601), which moves only when the fingerprint changes.
@@ -23,24 +24,30 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "executive_council.db"
+import os
+DB_PATH = Path(os.environ.get("EC_DB") or Path(__file__).parent / "executive_council.db")
 OUTCOMES = ("approved", "denied", "tabled", "withdrawn")
 
 
 def ensure_vote_columns(conn):
     """Add meetings.votes_hash / votes_updated_at if missing (safe to call on every start)."""
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(meetings)")}
-    for col in ("votes_hash", "votes_updated_at"):
-        if col not in cols:
-            conn.execute(f"ALTER TABLE meetings ADD COLUMN {col} TEXT")
+    for table, wanted in (("meetings", ("votes_hash", "votes_updated_at")),
+                          ("council_actions", ("absent", "tabled_at")),
+                          ("agenda_items", ("source",))):
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for col in wanted:
+            if cols and col not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
     conn.commit()
 
 
 def meeting_fingerprint(c, meeting_id):
     """Hash of everything /api/votes returns for a meeting's votes, independent of row ids."""
+    # a later meeting's decision on an item tabled here counts as a change to this meeting
     c.execute("""SELECT item_number, COALESCE(sub_item,''), outcome, COALESCE(description,''),
-                        COALESCE(dissenting_votes,''), COALESCE(abstaining,'')
-                 FROM council_actions WHERE meeting_id = ? AND action_type = 'vote'""", (meeting_id,))
+                        COALESCE(dissenting_votes,''), COALESCE(abstaining,''), COALESCE(absent,''), meeting_date
+                 FROM council_actions WHERE action_type = 'vote' AND (meeting_id = ?
+                   OR tabled_at = (SELECT meeting_date FROM meetings WHERE id = ?))""", (meeting_id, meeting_id))
     acts = sorted(map(repr, c.fetchall()))
     c.execute("""SELECT item_number, councilor_id, vote FROM councilor_vote_records WHERE meeting_id = ?""",
               (meeting_id,))
@@ -59,10 +66,23 @@ def stamp_meeting(c, meeting_id, now=None):
     return True
 
 
+def surname(full_name):
+    """'Karen Liot Hill' -> 'liot hill'; matches the surnames vote_rules writes."""
+    return (full_name.split(" ", 1)[1] if " " in full_name else full_name).lower()
+
+
 def surnames(field):
+    """Names in a dissent/abstain field, lowercased. Accepts full surnames ('Liot Hill') or the last
+    word only, as older rows have."""
     if not field:
         return set()
-    return {p.strip().split()[-1].lower() for p in field.replace(" and ", ",").split(",") if p.strip()}
+    out = set()
+    for p in field.replace(" and ", ",").split(","):
+        p = p.strip().lower()
+        if p:
+            out.add(p)
+            out.add(p.split()[-1])
+    return out
 
 
 def seated(c, date):
@@ -74,15 +94,18 @@ def seated(c, date):
 
 def build_for_meeting(c, meeting_id, date):
     council = seated(c, date)
-    c.execute(f"""SELECT id, item_number, dissenting_votes, abstaining FROM council_actions
+    cols = {r[1] for r in c.execute("PRAGMA table_info(council_actions)")}
+    absent_col = "absent" if "absent" in cols else "NULL"
+    c.execute(f"""SELECT id, item_number, dissenting_votes, abstaining, {absent_col} FROM council_actions
                   WHERE meeting_id = ? AND action_type = 'vote'
                   AND outcome IN ({','.join('?' * len(OUTCOMES))})""", (meeting_id, *OUTCOMES))
     rows = []
-    for action_id, item, dissent, abstain in c.fetchall():
-        no, ab = surnames(dissent), surnames(abstain)
+    for action_id, item, dissent, abstain, absent in c.fetchall():
+        no, ab, ad = surnames(dissent), surnames(abstain), surnames(absent)
         for cid, name, district in council:
-            last = name.split()[-1].lower()
-            vote = "no" if last in no or "all" in no else "abstain" if last in ab else "yes"
+            keys = {surname(name), name.split()[-1].lower()}
+            vote = ("no" if keys & no or "all" in no else "abstain" if keys & ab
+                    else "absent" if keys & ad else "yes")
             rows.append((action_id, meeting_id, date, item, cid, name, district, vote))
     return rows, len(council)
 
@@ -124,6 +147,10 @@ def main():
             (action_id, meeting_id, meeting_date, item_number, councilor_id, councilor_name, district, vote)
             VALUES (?,?,?,?,?,?,?,?)""", rows)
         changed = stamp_meeting(c, mid)
+        c.execute("""SELECT DISTINCT m.id FROM council_actions ca JOIN meetings m ON m.meeting_date = ca.tabled_at
+                     WHERE ca.meeting_id = ? AND ca.tabled_at IS NOT NULL""", (mid,))
+        for (earlier,) in c.fetchall():
+            stamp_meeting(c, earlier)
         print(f"  {date}: {len(rows)} vote records{' (changed)' if changed else ''}")
     conn.commit()
     conn.close()
