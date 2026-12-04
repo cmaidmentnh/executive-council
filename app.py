@@ -121,6 +121,45 @@ def norm_dept_filter(value):
     return normalize_dept(value)
 
 
+_SMALL = {"of", "and", "for", "the", "to", "in", "on", "a", "an", "at", "by"}
+_KEEP = {"NH", "II", "III", "IV", "DHHS", "DOT", "DES", "DOC", "DAS", "UNH", "USNH", "CCSNH", "PUC", "DMV", "IT", "NHES", "OPLC"}
+
+
+@app.template_filter('dept')
+def dept_filter(value):
+    """'DEPARTMENT OF HEALTH AND HUMAN SERVICES' -> 'Department of Health and Human Services'."""
+    v = normalize_dept(value)
+    if not v:
+        return ""
+    words = []
+    for i, w in enumerate(v.split()):
+        core = w.strip(",.()")
+        if core.upper() in _KEEP:
+            words.append(w.upper())
+        elif i and core.lower() in _SMALL:
+            words.append(w.lower())
+        else:
+            words.append("-".join(p[:1].upper() + p[1:].lower() for p in w.split("-")))
+    return " ".join(words)
+
+
+_LEAD = re.compile(r"^(?:FAILED\s*-\s*|TABLED\s*-\s*)?(?:authoriz(?:e|ed)|request(?:ed)? permission|approve[ds]?)\s+(?:,?\s*pursuant to [^,]+,\s*)?(?:the\s+[A-Z][\w ,&'()./-]*?\s+to\s+|to\s+)?", re.I)
+
+
+@app.template_filter('item_title')
+def item_title_filter(value, length=110):
+    """A short headline from an agenda description: drop the 'Authorize the X to' boilerplate."""
+    if not value:
+        return ""
+    t = re.sub(r"^\(?\d+[.)]\s+", "", value.strip())
+    t = _LEAD.sub("", t, count=1).strip()
+    t = t[:1].upper() + t[1:]
+    if len(t) > length:
+        cut = t.rfind(" ", 0, length)
+        t = t[:cut if cut > 40 else length].rstrip(" ,;") + "\u2026"
+    return t
+
+
 @app.template_filter('currency')
 def currency_filter(value):
     if value is None:
@@ -235,89 +274,138 @@ def sitemap_xml():
 
 # ─── ROUTES ───
 
+
+# ─── Shared helpers for the redesigned pages ───
+
+CURRENT_TERM_START = "2025-01-08"
+
+
+def vote_map(db, action_ids):
+    """{action_id: [{'name','last','district','vote'}...]} ordered by district, for vote squares."""
+    action_ids = [a for a in action_ids if a]
+    if not action_ids:
+        return {}
+    out = {}
+    q = ",".join("?" * len(action_ids))
+    for r in db.execute(f"""SELECT action_id, councilor_name, district, vote FROM councilor_vote_records
+                            WHERE action_id IN ({q}) ORDER BY action_id, district""", action_ids):
+        out.setdefault(r["action_id"], []).append({
+            "name": r["councilor_name"], "last": r["councilor_name"].split(" ", 1)[-1],
+            "district": r["district"], "vote": r["vote"]})
+    return out
+
+
+def action_for_item(db, item):
+    """The recorded council vote for an agenda item, matched on meeting + item number + sub-item."""
+    return db.execute("""SELECT * FROM council_actions WHERE meeting_id = ? AND item_number = ?
+                         AND COALESCE(sub_item,'') = COALESCE(?, '') AND action_type = 'vote'
+                         ORDER BY id LIMIT 1""",
+                      (item["meeting_id"], item["item_number"], item["sub_item"])).fetchone()
+
+
+def term_tallies(db, since=CURRENT_TERM_START):
+    """Per sitting councilor: yes/no/abstain counts and lone dissents since `since`."""
+    rows = db.execute("""
+        SELECT c.id, c.name, c.district, c.party,
+               SUM(cvr.vote='yes') yes, SUM(cvr.vote='no') no, SUM(cvr.vote='abstain') abstain,
+               COUNT(cvr.id) total
+        FROM councilors c LEFT JOIN councilor_vote_records cvr
+             ON cvr.councilor_id = c.id AND cvr.meeting_date >= ?
+        WHERE c.end_date IS NULL GROUP BY c.id ORDER BY c.district""", (since,)).fetchall()
+    lone = dict(db.execute("""
+        SELECT cvr.councilor_id, COUNT(*) FROM councilor_vote_records cvr
+        WHERE cvr.meeting_date >= ? AND cvr.vote = 'no' AND cvr.action_id IN (
+            SELECT action_id FROM councilor_vote_records WHERE meeting_date >= ?
+            GROUP BY action_id HAVING SUM(vote='no') = 1)
+        GROUP BY cvr.councilor_id""", (since, since)).fetchall())
+    result = []
+    for r in rows:
+        d = dict(r)
+        d["lone"] = lone.get(r["id"], 0)
+        d["no_pct"] = (100.0 * (d["no"] or 0) / d["total"]) if d["total"] else 0
+        result.append(d)
+    return result
+
+
+def agreement_matrix(db, since=CURRENT_TERM_START):
+    """Share of split votes on which each pair of sitting councilors voted the same way."""
+    council = db.execute("SELECT id, name FROM councilors WHERE end_date IS NULL ORDER BY district").fetchall()
+    ids = [c["id"] for c in council]
+    votes = {}
+    for r in db.execute("""
+        SELECT action_id, councilor_id, vote FROM councilor_vote_records
+        WHERE meeting_date >= ? AND action_id IN (
+            SELECT action_id FROM councilor_vote_records WHERE meeting_date >= ?
+            GROUP BY action_id HAVING SUM(vote<>'yes') > 0)""", (since, since)):
+        votes.setdefault(r["action_id"], {})[r["councilor_id"]] = r["vote"]
+    n_split = len(votes)
+    grid = {}
+    for a in ids:
+        for b in ids:
+            both = [v for v in votes.values() if a in v and b in v]
+            same = sum(1 for v in both if v[a] == v[b])
+            grid[(a, b)] = (100.0 * same / len(both)) if both else None
+    return council, grid, n_split
+
 @app.route('/')
 def index():
     db = get_db()
-    stats = {}
-    stats['meetings'] = db.execute("SELECT COUNT(*) FROM meetings").fetchone()[0]
-    stats['agenda_items'] = db.execute("SELECT COUNT(*) FROM agenda_items").fetchone()[0]
-    stats['vote_records'] = db.execute("SELECT COUNT(*) FROM councilor_vote_records").fetchone()[0]
-    stats['pdfs'] = db.execute("SELECT COUNT(*) FROM item_downloads").fetchone()[0]
-    stats['total_spending'] = db.execute("SELECT SUM(amount) FROM agenda_items WHERE amount > 0").fetchone()[0]
-    stats['vendors'] = db.execute("SELECT COUNT(DISTINCT vendor) FROM agenda_items WHERE vendor IS NOT NULL").fetchone()[0]
-    stats['contested'] = db.execute("SELECT COUNT(*) FROM council_actions WHERE dissenting_votes IS NOT NULL AND dissenting_votes <> ''").fetchone()[0]
+    stats = {
+        'meetings': db.execute("SELECT COUNT(*) FROM meetings").fetchone()[0],
+        'agenda_items': db.execute("SELECT COUNT(*) FROM agenda_items").fetchone()[0],
+        'vote_records': db.execute("SELECT COUNT(*) FROM councilor_vote_records").fetchone()[0],
+        'pdfs': db.execute("SELECT COUNT(*) FROM item_downloads").fetchone()[0],
+        'first_year': db.execute("SELECT MIN(SUBSTR(meeting_date,1,4)) FROM meetings").fetchone()[0],
+    }
 
-    # Latest meeting with full details
     latest = db.execute("""
         SELECT m.id, m.meeting_date,
-               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id) as item_count,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote') as votes,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id
-                AND dissenting_votes IS NOT NULL AND dissenting_votes <> '') as contested,
-               (SELECT SUM(ai.amount) FROM agenda_items ai WHERE ai.meeting_id = m.id AND ai.amount > 0) as total_value,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'confirmation') as confirmations,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'nomination') as nominations
-        FROM meetings m ORDER BY m.meeting_date DESC LIMIT 1
-    """).fetchone()
+               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id) item_count,
+               (SELECT SUM(amount) FROM agenda_items WHERE meeting_id = m.id AND amount > 0) total_value,
+               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id AND is_late_item = 1) late,
+               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id AND LOWER(description) LIKE '%sole source%') sole,
+               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote') votes
+        FROM meetings m ORDER BY m.meeting_date DESC LIMIT 1""").fetchone()
 
-    # Recent meetings
+    latest_items = db.execute("""
+        SELECT id, item_number, sub_item, department, vendor, description, amount, item_type,
+               is_late_item, is_tabled
+        FROM agenda_items WHERE meeting_id = ? AND amount > 0
+        ORDER BY amount DESC LIMIT 7""", (latest['id'],)).fetchall() if latest else []
+
+    tallies = term_tallies(db)
+
+    split = db.execute("""
+        SELECT ca.id action_id, ca.description, ca.outcome, ca.item_number, ca.meeting_id, m.meeting_date,
+               (SELECT a2.id FROM agenda_items a2 WHERE a2.meeting_id = ca.meeting_id
+                  AND a2.item_number = ca.item_number AND COALESCE(a2.sub_item,'') = COALESCE(ca.sub_item,'')) item_id,
+               (SELECT a2.amount FROM agenda_items a2 WHERE a2.meeting_id = ca.meeting_id
+                  AND a2.item_number = ca.item_number AND COALESCE(a2.sub_item,'') = COALESCE(ca.sub_item,'')) amount,
+               (SELECT a2.vendor FROM agenda_items a2 WHERE a2.meeting_id = ca.meeting_id
+                  AND a2.item_number = ca.item_number AND COALESCE(a2.sub_item,'') = COALESCE(ca.sub_item,'')) vendor
+        FROM council_actions ca JOIN meetings m ON m.id = ca.meeting_id
+        WHERE ca.action_type = 'vote' AND ca.dissenting_votes IS NOT NULL AND ca.dissenting_votes <> ''
+        ORDER BY m.meeting_date DESC, CAST(ca.item_number AS INTEGER) LIMIT 6""").fetchall()
+    split_votes = vote_map(db, [r['action_id'] for r in split])
+
     recent = db.execute("""
         SELECT m.id, m.meeting_date,
-               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id) as item_count,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote') as votes,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id
-                AND dissenting_votes IS NOT NULL AND dissenting_votes <> '') as contested
-        FROM meetings m ORDER BY m.meeting_date DESC LIMIT 8 OFFSET 1
-    """).fetchall()
+               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id) item_count,
+               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote') votes,
+               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote'
+                  AND dissenting_votes IS NOT NULL AND dissenting_votes <> '') contested
+        FROM meetings m ORDER BY m.meeting_date DESC LIMIT 6 OFFSET 1""").fetchall()
 
-    # Recent contested votes
-    recent_contested = db.execute("""
-        SELECT ca.description, ca.dissenting_votes, ca.outcome, ca.item_number,
-               m.meeting_date, m.id as meeting_id,
-               (SELECT MIN(a2.id) FROM agenda_items a2
-                WHERE a2.meeting_id = ca.meeting_id AND a2.item_number = ca.item_number) as item_id
-        FROM council_actions ca
-        JOIN meetings m ON m.id = ca.meeting_id
-        WHERE ca.dissenting_votes IS NOT NULL AND ca.dissenting_votes <> ''
-        ORDER BY m.meeting_date DESC, ca.item_number
-        LIMIT 5
-    """).fetchall()
-
-    # Current councilors
-    councilors = db.execute("""
-        SELECT c.*,
-               (SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id AND vote = 'no') as no_votes,
-               (SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id) as total_votes
-        FROM councilors c WHERE c.end_date IS NULL ORDER BY c.district
-    """).fetchall()
-
-    # Yearly spending for chart
-    yearly_spending = db.execute("""
-        SELECT SUBSTR(m.meeting_date, 1, 4) as year,
-               SUM(ai.amount) as spending,
-               COUNT(*) as items
-        FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        WHERE ai.amount > 0
-        GROUP BY SUBSTR(m.meeting_date, 1, 4)
-        ORDER BY year
-    """).fetchall()
-
-    # Top 5 vendors by total spending
-    vnorm = VENDOR_NORM_SQL.format(col='ai.vendor')
-    top_vendors = db.execute(f"""
-        SELECT {vnorm} as vendor, SUM(ai.amount) as total, COUNT(*) as items
-        FROM agenda_items ai
-        WHERE ai.vendor IS NOT NULL AND ai.amount > 0
-        GROUP BY {vnorm}
-        ORDER BY total DESC
-        LIMIT 5
-    """).fetchall()
+    yearly = db.execute("""
+        SELECT SUBSTR(m.meeting_date,1,4) year, COUNT(*) items, SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) spending
+        FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        GROUP BY 1 ORDER BY 1""").fetchall()
+    ymax = max((y['spending'] or 0) for y in yearly) if yearly else 1
 
     db.close()
-    return render_template('index.html', stats=stats, latest=latest, recent=recent,
-                           recent_contested=recent_contested, councilors=councilors,
-                           top_vendors=top_vendors, yearly_spending=yearly_spending)
+    return render_template('index.html', stats=stats, latest=latest, latest_items=latest_items,
+                           tallies=tallies, split=split, split_votes=split_votes, recent=recent,
+                           yearly=yearly, ymax=ymax)
 
 
 @app.route('/meetings')
@@ -1224,6 +1312,23 @@ def login_required(f):
             return redirect(url_for('login', next=request.url))
         return f(*args, **kwargs)
     return wrapper
+
+
+def _asset_version():
+    import hashlib
+    try:
+        with open(os.path.join(os.path.dirname(__file__), 'static', 'site.css'), 'rb') as f:
+            return hashlib.md5(f.read()).hexdigest()[:8]
+    except OSError:
+        return '1'
+
+
+ASSET_V = _asset_version()
+
+
+@app.context_processor
+def inject_asset_version():
+    return {'asset_v': ASSET_V}
 
 
 @app.context_processor

@@ -3,17 +3,21 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{% block title %}NH Executive Council{% endblock %}</title>
-    <meta name="description" content="{% block description %}Search 14 years of NH Executive Council meetings, contracts, votes, and appointments (2012-2026). {{ '{:,}'.format(footer_meetings) }} meetings, {{ '{:,}'.format(footer_docs) }} documents.{% endblock %}">
+    <title>{% block title %}Granite State G&amp;C Tracker{% endblock %}</title>
+    {% set page_desc %}{% block description %}Every New Hampshire Governor and Executive Council meeting since 2012: contracts, vendors, appointments and how each councilor voted.{% endblock %}{% endset %}
+    <meta name="description" content="{{ page_desc|trim }}">
     <link rel="canonical" href="https://executivecouncilnh.com{{ request.path }}">
-    <meta property="og:title" content="{{ self.title() }}">
-    <meta property="og:description" content="Search 14 years of NH Executive Council meetings, contracts, votes, and appointments.">
+    <meta property="og:title" content="{{ self.title()|striptags }}">
+    <meta property="og:description" content="{{ page_desc|trim }}">
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://executivecouncilnh.com{{ request.path }}">
-    <meta property="og:site_name" content="Granite State G&C Tracker">
-    <meta name="twitter:card" content="summary">
-    <meta name="twitter:title" content="{{ self.title() }}">
-    <meta name="twitter:description" content="Search 14 years of NH Executive Council meetings, contracts, votes, and appointments.">
+    <meta property="og:site_name" content="Granite State G&amp;C Tracker">
+    <meta property="og:image" content="https://executivecouncilnh.com/static/img/og-default.jpg?v={{ asset_v }}">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="{{ self.title()|striptags }}">
+    <meta name="twitter:description" content="{{ page_desc|trim }}">
+    <meta name="twitter:image" content="https://executivecouncilnh.com/static/img/og-default.jpg?v={{ asset_v }}">
+    <link rel="icon" type="image/svg+xml" href="/static/img/favicon.svg?v={{ asset_v }}">
     <script type="application/ld+json">
     {
         "@context": "https://schema.org",
@@ -25,11 +29,6 @@
             "@type": "SearchAction",
             "target": "https://executivecouncilnh.com/search?q={search_term_string}",
             "query-input": "required name=search_term_string"
-        },
-        "publisher": {
-            "@type": "Organization",
-            "name": "Granite State G&C Tracker",
-            "url": "https://executivecouncilnh.com"
         }
     }
     </script>
@@ -40,69 +39,103 @@
         "name": "New Hampshire Governor & Council Records (2012-present)",
         "description": "Structured records of New Hampshire Executive Council meetings, agenda items, state contracts, vendor spending, personnel nominations, and individual councilor votes from 2012 to the present.",
         "url": "https://executivecouncilnh.com",
-        "keywords": ["New Hampshire Executive Council", "Governor and Council", "state contracts", "nominations", "councilor votes", "state spending", "NH government transparency"],
+        "keywords": ["New Hampshire Executive Council", "Governor and Council", "state contracts", "nominations", "councilor votes", "state spending"],
         "temporalCoverage": "2012/..",
         "spatialCoverage": "New Hampshire, USA",
         "isAccessibleForFree": true,
-        "license": "https://executivecouncilnh.com",
-        "creator": {
-            "@type": "Organization",
-            "name": "Granite State G&C Tracker",
-            "url": "https://executivecouncilnh.com"
-        }
+        "creator": {"@type": "Organization", "name": "Granite State G&C Tracker", "url": "https://executivecouncilnh.com"}
     }
     </script>
+    {% block head %}{% endblock %}
     <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <script src="https://cdn.tailwindcss.com"></script>
-    <link rel="alternate" type="application/rss+xml" title="Granite State G&C Tracker" href="/feed.xml">
-    <link rel="stylesheet" href="/static/style.css">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@600;700;800&family=Source+Sans+3:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    <link rel="alternate" type="application/rss+xml" title="Granite State G&amp;C Tracker" href="/feed.xml">
+    <link rel="stylesheet" href="/static/site.css?v={{ asset_v }}">
 </head>
-<body class="bg-white text-slate-800">
+<body>
+{% set ep = request.endpoint %}
+<header class="nav" id="nav">
+    <div class="nav-inner">
+        <a href="/" class="brand" aria-label="Granite State G&amp;C Tracker home">
+            <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" fill="#b8912f"/><path d="M16 5.5l1.2 2.3h-2.4zM16 8.5c-3.6 0-6.3 2.8-6.6 6.2h13.2c-.3-3.4-3-6.2-6.6-6.2zM8 15.8h16v1.6H8zM9.4 18.6h1.8v6.2H9.4zm3.6 0h1.8v6.2H13zm4.2 0H19v6.2h-1.8zm3.6 0h1.8v6.2h-1.8zM7 25.6h18v1.9H7z" fill="#0e1726"/></svg>
+            <span class="brand-name">Granite State G&amp;C Tracker<small>Unofficial NH Executive Council Data</small></span>
+        </a>
+        <nav class="nav-links" aria-label="Main">
+            <a href="/meetings" class="{{ 'active' if ep in ('meetings','meeting_detail') }}">Meetings</a>
+            <a href="/items" class="{{ 'active' if ep in ('items_browse','item_detail') }}">Items</a>
+            <a href="/councilors" class="{{ 'active' if ep in ('councilors','councilor_detail') }}">Councilors</a>
+            <a href="/vendors" class="{{ 'active' if ep in ('vendors','vendor_detail') }}">Vendors</a>
+            <a href="/departments" class="{{ 'active' if ep in ('departments','department_detail') }}">Departments</a>
+            <a href="/nominations" class="{{ 'active' if ep == 'nominations' }}">Appointments</a>
+            <a href="/contested" class="{{ 'active' if ep == 'contested' }}">Split Votes</a>
+        </nav>
+        <form action="/search" method="get" class="nav-search" role="search">
+            <svg fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><path d="m21 21-4.6-4.6"/></svg>
+            <input type="search" name="q" placeholder="Search vendors, items, people" aria-label="Search" value="{{ request.args.get('q','') if ep == 'search' else '' }}">
+        </form>
+        {% if current_user %}
+        <a href="/account" class="nav-user">Account</a>
+        {% else %}
+        <a href="/login" class="nav-user">Sign in</a>
+        {% endif %}
+        <button class="nav-toggle" aria-label="Open menu" aria-expanded="false" onclick="var n=document.getElementById('nav');n.classList.toggle('open');this.setAttribute('aria-expanded',n.classList.contains('open'))">
+            <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+        </button>
+    </div>
+    <div class="nav-drawer">
+        <form action="/search" method="get" role="search"><input type="search" name="q" placeholder="Search vendors, items, people" aria-label="Search"></form>
+        <a href="/meetings">Meetings</a>
+        <a href="/items">Items</a>
+        <a href="/councilors">Councilors</a>
+        <a href="/vendors">Vendors</a>
+        <a href="/departments">Departments</a>
+        <a href="/nominations">Appointments</a>
+        <a href="/contested">Split Votes</a>
+        <a href="{{ '/account' if current_user else '/login' }}">{{ 'Account' if current_user else 'Sign in' }}</a>
+    </div>
+</header>
 
-    <!-- Navigation -->
-    <header class="site-nav">
-        <div class="nav-inner">
-            <a href="/" class="site-logo">Granite State G&amp;C Tracker</a>
+{% block hero %}{% endblock %}
 
-            <button class="nav-toggle" aria-label="Menu" onclick="document.querySelector('.nav-center').classList.toggle('open')">
-                <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
-            </button>
+<main>
+    {% block content %}{% endblock %}
+</main>
 
-            <nav class="nav-center">
-                <a href="/meetings" class="nav-link {% if request.endpoint in ('meetings','meeting_detail','item_detail') %}active{% endif %}">Meetings</a>
-                <a href="/items" class="nav-link {% if request.endpoint == 'items_browse' %}active{% endif %}">Items</a>
-                <a href="/councilors" class="nav-link {% if request.endpoint in ('councilors','councilor_detail') %}active{% endif %}">Councilors</a>
-                <a href="/vendors" class="nav-link {% if request.endpoint in ('vendors','vendor_detail') %}active{% endif %}">Vendors</a>
-                <a href="/departments" class="nav-link {% if request.endpoint in ('departments','department_detail') %}active{% endif %}">Departments</a>
-                <a href="/nominations" class="nav-link {% if request.endpoint == 'nominations' %}active{% endif %}">Personnel</a>
-                <a href="/contested" class="nav-link {% if request.endpoint == 'contested' %}active{% endif %}">Contested</a>
-                <form action="/search" method="get" class="nav-search">
-                    <svg fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-                    <input type="text" name="q" placeholder="Search..." aria-label="Search">
-                </form>
-                {% if current_user %}
-                <a href="/account" class="nav-link text-xs">{{ current_user.email.split('@')[0] }}</a>
-                {% else %}
-                <a href="/login" class="nav-link text-xs">Sign In</a>
-                {% endif %}
-            </nav>
+<footer class="foot">
+    <div class="foot-inner">
+        <div>
+            <h4>Granite State G&amp;C Tracker</h4>
+            <p>An unofficial, searchable record of the New Hampshire Governor and Executive Council: every agenda item, contract and appointment since {{ footer_year_start }}, and how each councilor voted.</p>
+            <p class="tiny">Data from public agendas and minutes posted by the <a href="https://www.sos.nh.gov/administration/governor-executive-council">NH Secretary of State</a>. Not affiliated with the State of New Hampshire.</p>
         </div>
-    </header>
-
-    <!-- Main content -->
-    <main class="container page-wrap">
-        {% block content %}{% endblock %}
-    </main>
-
-    <!-- Footer -->
-    <footer class="site-footer">
-        <div class="container flex flex-col sm:flex-row justify-between items-center gap-2 text-center sm:text-left">
-            <div>Data from the <a href="https://www.sos.nh.gov">NH Secretary of State</a> &middot; {{ "{:,}".format(footer_meetings) }} meetings &middot; {{ footer_year_start }}&ndash;{{ footer_year_end }}</div>
-            <div>{{ "{:,}".format(footer_docs) }} documents &middot; {{ "{:,}".format(footer_votes) }} vote records &middot; <a href="/feed.xml">RSS</a></div>
+        <div>
+            <h4>Browse</h4>
+            <ul>
+                <li><a href="/meetings">Meetings</a></li>
+                <li><a href="/items">Agenda items</a></li>
+                <li><a href="/councilors">Councilors and voting records</a></li>
+                <li><a href="/vendors">Vendors</a></li>
+                <li><a href="/departments">Departments</a></li>
+                <li><a href="/nominations">Appointments</a></li>
+                <li><a href="/contested">Split votes</a></li>
+            </ul>
         </div>
-    </footer>
-
-    {% block scripts %}{% endblock %}
+        <div>
+            <h4>Follow the agenda</h4>
+            <ul>
+                <li><a href="/register">Email alerts for new agendas</a></li>
+                <li><a href="/feed.xml">RSS feed</a></li>
+                <li><a href="/data">Feeds, filters and data</a></li>
+            </ul>
+            <p class="tiny" style="margin-top:14px">{{ "{:,}".format(footer_meetings) }} meetings &middot; {{ "{:,}".format(footer_docs) }} documents &middot; {{ "{:,}".format(footer_votes) }} recorded votes</p>
+        </div>
+    </div>
+    <div class="foot-base">
+        <span>&copy; {{ footer_year_end }} Granite State G&amp;C Tracker</span>
+        <span>State House photo: Quintin Soloviev, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>, via <a href="https://commons.wikimedia.org/wiki/File:New_Hampshire_State_House.jpg">Wikimedia Commons</a></span>
+    </div>
+</footer>
+{% block scripts %}{% endblock %}
 </body>
 </html>
