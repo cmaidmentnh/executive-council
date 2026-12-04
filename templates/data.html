@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% import "_macros.html" as ui %}
 {% block title %}Feeds and data — Granite State G&amp;C Tracker{% endblock %}
-{% block description %}Build an RSS feed or JSON query for any vendor, department, dollar amount or keyword on New Hampshire Governor and Council agendas.{% endblock %}
+{% block description %}RSS feeds, a JSON votes API, a Claude connector and the full SQLite database for New Hampshire Governor and Council records.{% endblock %}
 {% block hero %}{{ ui.phead("Feeds and data", crumbs=[("Home","/"),("Feeds and data",None)], lede="Get a ping when something you care about lands on a Governor and Council agenda, or pull the records into your own tools. Everything here is free and needs no account.") }}{% endblock %}
 
 {% block content %}
@@ -33,6 +33,42 @@
     <p class="small muted" style="margin-top:10px">Paste the RSS address into Slack (<span class="mono">/feed subscribe</span>), Feedly, Inoreader or a Zapier "RSS by Zapier" trigger to get a message each time a matching item is posted.</p>
   </section>
 
+  <section id="votes">
+    <div class="section-title"><h2>Votes by item</h2></div>
+    <p style="margin-top:10px;max-width:760px">How each councilor voted on any agenda item, with the vendor, department and amount. Look up one item by meeting date and item number, or pull everything that changed since a date to keep your own copy current.</p>
+    <div class="tbl-wrap" style="margin-top:12px">
+      <table class="tbl tbl-compact">
+        <thead><tr><th>Request</th><th>Returns</th></tr></thead>
+        <tbody>
+          <tr><td class="mono"><a href="/api/votes?date=2026-11-10&amp;item=12">/api/votes?date=2026-11-10&amp;item=12</a></td><td>One item. Add <span class="mono">&amp;sub=A</span> for a lettered sub-item.</td></tr>
+          <tr><td class="mono"><a href="/api/votes?date=2026-11-10">/api/votes?date=2026-11-10</a></td><td>Every item at one meeting</td></tr>
+          <tr><td class="mono">/api/votes?changed_since=2026-12-04</td><td>Every vote in meetings whose votes were added or changed after that time (UTC), oldest change first, 10 meetings a page (<span class="mono">limit</span> up to 50). Follow <span class="mono">next</span> until it is null, then save the largest <span class="mono">votes_updated_at</span> for tomorrow's call.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="small muted" style="margin-top:10px">Each vote is yes, no or abstain. Absences are not recorded. Records marked <span class="mono">"source": "minutes_only"</span> are votes in the minutes whose agenda item the scraper does not have, so they carry no vendor or amount.</p>
+  </section>
+
+  <div class="grid-2">
+    <section class="panel accent-gold">
+      <div class="panel-head"><h2>Claude connector</h2></div>
+      <div class="panel-body stack-sm">
+        <p>Ask Claude questions about the council in plain English: "How did each councilor vote on Department of Corrections contracts this term?" or "Which split votes did Councilor Wheeler cast in 2026?"</p>
+        <p class="small">In Claude, open Settings, then Connectors, choose <b>Add custom connector</b>, and paste:</p>
+        <code class="mono small" style="display:block;color:var(--ink)">https://executivecouncilnh.com/mcp</code>
+        <p class="small muted">No login. The tools search items, meetings, councilor voting records, split votes and vendors, and can run read-only SQL on the database.</p>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>The whole database</h2></div>
+      <div class="panel-body stack-sm">
+        <p>Every meeting, agenda item, minutes action and councilor vote since 2012 in one SQLite file, rebuilt each night.</p>
+        <p><a class="btn btn-sm" href="/download/executive_council.db.gz">{{ ui.icon('download') }} executive_council.db.gz</a></p>
+        <p class="small muted">Open it with <span class="mono">sqlite3</span>, DB Browser for SQLite, Datasette or pandas. Start with <span class="mono">agenda_items</span>, <span class="mono">council_actions</span> and <span class="mono">councilor_vote_records</span>.</p>
+      </div>
+    </section>
+  </div>
+
   <div class="grid-2">
     <section>
       <div class="section-title"><h2>Filters</h2></div>
@@ -58,6 +94,7 @@
       <div class="list" style="margin-top:6px">
         <div class="list-row" style="padding-left:0"><span><span class="t mono">/feed.xml</span><br><span class="s">RSS, newest first, with every filter above.</span></span></div>
         <div class="list-row" style="padding-left:0"><span><span class="t mono">/api/items</span><br><span class="s">JSON with department, vendor, amount, outcome and who voted no. Open to any website (CORS).</span></span></div>
+        <div class="list-row" style="padding-left:0"><span><span class="t mono">/api/votes</span><br><span class="s">Each councilor's vote by meeting date and item number. <a href="#votes">Details above.</a></span></span></div>
         <div class="list-row" style="padding-left:0"><span><span class="t mono">/export/meeting/&lt;id&gt;</span><br><span class="s">CSV of one meeting's agenda. The button is on every meeting page.</span></span></div>
         <div class="list-row" style="padding-left:0"><span><span class="t mono">/api/stats</span><br><span class="s">Record counts as JSON.</span></span></div>
         <div class="list-row" style="padding-left:0"><span><span class="t">Source code</span><br><span class="s"><a href="https://github.com/cmaidmentnh/executive-council">github.com/cmaidmentnh/executive-council</a>, including the scraper.</span></span></div>

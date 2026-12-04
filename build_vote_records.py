@@ -9,16 +9,54 @@ Rule (matches the rows built for 2012 through 2026-02-11):
   - 'no' if their surname is in dissenting_votes, 'abstain' if in abstaining,
     otherwise 'yes'; dissenting_votes = 'ALL' means every councilor voted no
 
+Each meeting also gets votes_hash (a fingerprint of its outcomes and votes) and
+votes_updated_at (UTC, ISO 8601), which moves only when the fingerprint changes.
+/api/votes?changed_since= reads votes_updated_at.
+
 Usage:
   python3 build_vote_records.py --from 2026-02-12        # rebuild those meetings
   python3 build_vote_records.py --check 2026-01-28       # compare against existing rows, write nothing
 """
+import hashlib
 import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 DB_PATH = Path(__file__).parent / "executive_council.db"
 OUTCOMES = ("approved", "denied", "tabled", "withdrawn")
+
+
+def ensure_vote_columns(conn):
+    """Add meetings.votes_hash / votes_updated_at if missing (safe to call on every start)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(meetings)")}
+    for col in ("votes_hash", "votes_updated_at"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE meetings ADD COLUMN {col} TEXT")
+    conn.commit()
+
+
+def meeting_fingerprint(c, meeting_id):
+    """Hash of everything /api/votes returns for a meeting's votes, independent of row ids."""
+    c.execute("""SELECT item_number, COALESCE(sub_item,''), outcome, COALESCE(description,''),
+                        COALESCE(dissenting_votes,''), COALESCE(abstaining,'')
+                 FROM council_actions WHERE meeting_id = ? AND action_type = 'vote'""", (meeting_id,))
+    acts = sorted(map(repr, c.fetchall()))
+    c.execute("""SELECT item_number, councilor_id, vote FROM councilor_vote_records WHERE meeting_id = ?""",
+              (meeting_id,))
+    votes = sorted(map(repr, c.fetchall()))
+    return hashlib.sha1("\n".join(acts + ["--"] + votes).encode()).hexdigest()
+
+
+def stamp_meeting(c, meeting_id, now=None):
+    """Update votes_hash; move votes_updated_at only if the hash changed. Returns True if changed."""
+    h = meeting_fingerprint(c, meeting_id)
+    c.execute("SELECT votes_hash FROM meetings WHERE id = ?", (meeting_id,))
+    if c.fetchone()[0] == h:
+        return False
+    now = now or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    c.execute("UPDATE meetings SET votes_hash = ?, votes_updated_at = ? WHERE id = ?", (h, now, meeting_id))
+    return True
 
 
 def surnames(field):
@@ -51,8 +89,17 @@ def build_for_meeting(c, meeting_id, date):
 
 def main():
     conn = sqlite3.connect(DB_PATH, timeout=30)
+    ensure_vote_columns(conn)
     c = conn.cursor()
     mode, arg = sys.argv[1], sys.argv[2]
+
+    if mode == "--stamp-all":
+        # one-time backfill: every meeting with recorded votes gets the given timestamp
+        c.execute("SELECT DISTINCT meeting_id FROM councilor_vote_records")
+        n = sum(stamp_meeting(c, mid, arg) for (mid,) in c.fetchall())
+        conn.commit()
+        print(f"stamped {n} meetings at {arg}")
+        return
 
     if mode == "--check":
         c.execute("SELECT id FROM meetings WHERE meeting_date = ?", (arg,))
@@ -76,7 +123,8 @@ def main():
         c.executemany("""INSERT INTO councilor_vote_records
             (action_id, meeting_id, meeting_date, item_number, councilor_id, councilor_name, district, vote)
             VALUES (?,?,?,?,?,?,?,?)""", rows)
-        print(f"  {date}: {len(rows)} vote records")
+        changed = stamp_meeting(c, mid)
+        print(f"  {date}: {len(rows)} vote records{' (changed)' if changed else ''}")
     conn.commit()
     conn.close()
 

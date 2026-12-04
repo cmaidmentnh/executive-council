@@ -481,6 +481,10 @@ def update_minutes_and_votes():
             log.info("Minutes: nothing new")
     except Exception as e:
         log.error(f"Minutes update failed: {e}")
+    try:
+        subprocess.run([py, str(here / "export_public_db.py")], check=True, timeout=900)
+    except Exception as e:
+        log.error(f"Public database export failed: {e}")
 
 
 def main():

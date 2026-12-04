@@ -15,3 +15,4 @@ generate_*.py
 upload_*.sh
 venv/
 .env
+public/

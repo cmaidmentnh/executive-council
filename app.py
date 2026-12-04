@@ -30,6 +30,12 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
 app.secret_key = os.environ.get('SECRET_KEY', secrets.token_hex(32))
 DB_PATH = os.path.join(os.path.dirname(__file__), "executive_council.db")
+
+try:  # schema columns used by /api/votes; created here so a fresh deploy works before the next vote rebuild
+    from build_vote_records import ensure_vote_columns
+    _c = sqlite3.connect(DB_PATH, timeout=30); ensure_vote_columns(_c); _c.close()
+except Exception as _e:  # never block startup on this
+    print(f"ensure_vote_columns: {_e}")
 R2_BASE = "https://pub-53c5014580f5456185d5efde8511a616.r2.dev"
 
 # SQL expression to normalize vendor names (strip comma before Inc/LLC/LLP/Corp/Co./Ltd)
@@ -230,6 +236,9 @@ Searchable database of New Hampshire Executive Council meetings, contracts, vote
 - /contested - Non-unanimous votes and contested items
 - /search - Full-text search across all meetings and agenda items
 - /data - RSS feed builder and JSON API (/api/items) with filters for vendor, department, amount, dates
+- /api/votes - JSON of each councilor's recorded vote by meeting date and item number, with changed_since for syncing
+- /mcp - Claude connector (MCP, no login): search items, meetings, councilor votes, split votes, vendors, read-only SQL
+- /download/executive_council.db.gz - the full SQLite database, rebuilt nightly
 
 ## Data
 - 14+ years of meeting data (2012-2026)
@@ -2366,6 +2375,176 @@ def api_items():
     return resp
 
 
+def _votes_with_party(db, action_ids):
+    """{action_id: [{'name','district','party','vote'}]} ordered by district."""
+    action_ids = [a for a in set(action_ids) if a]
+    out = {}
+    for i in range(0, len(action_ids), 900):
+        chunk = action_ids[i:i + 900]
+        for r in db.execute(f"""SELECT v.action_id, v.councilor_name, v.district, c.party, v.vote
+                                FROM councilor_vote_records v LEFT JOIN councilors c ON c.id = v.councilor_id
+                                WHERE v.action_id IN ({",".join("?" * len(chunk))})
+                                ORDER BY v.action_id, v.district""", chunk):
+            out.setdefault(r["action_id"], []).append(
+                {"name": r["councilor_name"], "district": r["district"], "party": r["party"], "vote": r["vote"]})
+    return out
+
+
+def vote_records_for_items(db, items, only_voted=False, desc_chars=None, used_actions=None):
+    """One JSON-ready record per agenda item: item fields, outcome and each councilor's vote.
+    `items` are agenda_items rows that also carry meeting_date and votes_updated_at."""
+    acts_by_meeting, picked = {}, []
+    for it in items:
+        mid = it["meeting_id"]
+        if mid not in acts_by_meeting:
+            acts_by_meeting[mid] = _meeting_vote_actions(db, mid)
+        action, block = _best_action(it, acts_by_meeting[mid])
+        if only_voted and not action:
+            continue
+        picked.append((it, action, block))
+    votes = _votes_with_party(db, [a["id"] for _, a, _ in picked if a])
+    out = []
+    if used_actions is not None:
+        used_actions.update(a["id"] for _, a, _ in picked if a)
+    for it, action, block in picked:
+        desc = it["description"] or ""
+        if desc_chars and len(desc) > desc_chars:
+            desc = desc[:desc_chars].rsplit(" ", 1)[0] + " ..."
+        rows = votes.get(action["id"], []) if action else []
+        out.append({
+            "meeting_date": it["meeting_date"],
+            "item_number": _num(it["item_number"]),
+            "sub_item": it["sub_item"] or None,
+            "item_id": it["id"],
+            "url": f"{SITE_URL}/item/{it['id']}",
+            "department": dept_filter(it["department"]) if it["department"] else None,
+            "vendor": it["vendor"],
+            "vendor_city": it["vendor_city"],
+            "amount": it["amount"],
+            "item_type": it["item_type"],
+            "consent_calendar": bool(it["is_consent_calendar"]),
+            "description": desc,
+            "outcome": _outcome(action) if action else None,
+            "block_vote": bool(block) if action else None,
+            "votes": rows or None,
+            "voted_no": [r["name"] for r in rows if r["vote"] == "no"],
+            "abstained": [r["name"] for r in rows if r["vote"] == "abstain"],
+            "votes_updated_at": it["votes_updated_at"] if action else None,
+            "source": "agenda",
+        })
+    return out
+
+
+def meeting_vote_records(db, meeting_id, only_voted=False, num=None, sub=None, desc_chars=None):
+    """All records for one meeting: agenda items (with their vote) plus votes in the minutes that
+    match no agenda item (late items the agenda scrape missed), marked source='minutes_only'."""
+    rows = db.execute(f"""SELECT {_ITEM_COLS} FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+                          WHERE ai.meeting_id = ? ORDER BY {_agenda_order_sql()}""", (meeting_id,)).fetchall()
+    used = set()
+    vote_records_for_items(db, rows, used_actions=used)  # which actions belong to an agenda item
+    if num is not None:
+        rows = [r for r in rows if _num(r["item_number"]) == _num(num)
+                and (not sub or (r["sub_item"] or "").upper() == sub.upper())]
+    out = vote_records_for_items(db, rows, only_voted=only_voted, desc_chars=desc_chars)
+    m = db.execute("SELECT meeting_date, votes_updated_at FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
+    orphans = [a for a in _meeting_vote_actions(db, meeting_id) if a["id"] not in used
+               and a["outcome"] in ("approved", "denied", "tabled", "withdrawn")
+               and (num is None or (_num(a["item_number"]) == _num(num)
+                                    and (not sub or (a["sub_item"] or "").upper() == sub.upper())))]
+    votes = _votes_with_party(db, [a["id"] for a in orphans])
+    for a in orphans:
+        rows_v = votes.get(a["id"], [])
+        if not rows_v:
+            continue
+        desc = a["description"] or ""
+        if desc_chars and len(desc) > desc_chars:
+            desc = desc[:desc_chars].rsplit(" ", 1)[0] + " ..."
+        out.append({
+            "meeting_date": m["meeting_date"], "item_number": _num(a["item_number"]),
+            "sub_item": a["sub_item"] or None, "item_id": None, "url": f"{SITE_URL}/meeting/{meeting_id}",
+            "department": None, "vendor": None, "vendor_city": None, "amount": None, "item_type": None,
+            "consent_calendar": None, "description": desc, "outcome": _outcome(a), "block_vote": False,
+            "votes": rows_v, "voted_no": [r["name"] for r in rows_v if r["vote"] == "no"],
+            "abstained": [r["name"] for r in rows_v if r["vote"] == "abstain"],
+            "votes_updated_at": m["votes_updated_at"], "source": "minutes_only",
+        })
+    return out
+
+
+_ITEM_COLS = """ai.id, ai.meeting_id, ai.item_number, ai.sub_item, ai.department, ai.vendor, ai.vendor_city,
+                ai.amount, ai.item_type, ai.is_consent_calendar, ai.description,
+                m.meeting_date, m.votes_updated_at"""
+
+
+@app.route('/api/votes')
+def api_votes():
+    """Recorded council votes, one record per agenda item.
+
+    Look up one item:   /api/votes?date=2026-11-10&item=12   (add &sub=A for lettered sub-items)
+    One meeting:        /api/votes?date=2026-11-10
+    Nightly sync:       /api/votes?changed_since=2026-12-04T00:00:00Z   (pages by whole meetings; follow `next`)
+    """
+    db = get_db()
+    date = (request.args.get("date") or "").strip()
+    item = (request.args.get("item") or "").strip()
+    sub = (request.args.get("sub") or "").strip().upper()
+    since = (request.args.get("changed_since") or "").strip()
+    err = None
+    if not date and not since:
+        err = "Give date=YYYY-MM-DD (optionally with item=), or changed_since=YYYY-MM-DD[THH:MM:SSZ]."
+    elif date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        err = "date must be YYYY-MM-DD."
+    elif since and not re.fullmatch(r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?Z?)?", since):
+        err = "changed_since must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ (UTC)."
+    if err:
+        db.close()
+        resp = jsonify({"error": err, "docs": f"{SITE_URL}/data#votes"})
+        resp.status_code = 400
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        return resp
+
+    body = {}
+    if date:
+        m = db.execute("SELECT id, votes_updated_at FROM meetings WHERE meeting_date = ?", (date,)).fetchone()
+        records = meeting_vote_records(db, m["id"], num=item or None, sub=sub or None) if m else []
+        body = {"date": date, "item": item or None, "sub": sub or None,
+                "meeting_found": bool(m), "minutes_posted": bool(m and m["votes_updated_at"]),
+                "count": len(records), "records": records}
+    else:
+        if "T" not in since:
+            since += "T00:00:00Z"
+        since = since if since.endswith("Z") else since + "Z"
+        per = request.args.get("limit", "")
+        per = max(1, min(int(per), 50)) if per.isdigit() else 10
+        after = (request.args.get("after") or "").strip()  # cursor: "<votes_updated_at>|<meeting_date>"
+        cur_ts, cur_d = (after.split("|", 1) + [""])[:2] if after else ("", "")
+        meets = db.execute("""SELECT id, meeting_date, votes_updated_at FROM meetings
+                              WHERE votes_updated_at > ?
+                                AND (? = '' OR (votes_updated_at, meeting_date) > (?, ?))
+                              ORDER BY votes_updated_at, meeting_date LIMIT ?""",
+                           (since, cur_ts, cur_ts, cur_d, per + 1)).fetchall()
+        more = len(meets) > per
+        meets = meets[:per]
+        records = []
+        for mt in meets:
+            records += meeting_vote_records(db, mt["id"], only_voted=True)
+        body = {"changed_since": since, "meetings": [m["meeting_date"] for m in meets],
+                "count": len(records), "records": records, "next": None}
+        if more:
+            last = meets[-1]
+            from urllib.parse import urlencode
+            body["next"] = f"{SITE_URL}/api/votes?" + urlencode(
+                {"changed_since": since, "limit": per, "after": f"{last['votes_updated_at']}|{last['meeting_date']}"})
+    db.close()
+    body["note"] = ("Votes come from the official minutes. Each councilor is yes, no or abstain; "
+                    "absences are not recorded. An amendment's amount is the new contract total. "
+                    "source='minutes_only' marks a vote in the minutes whose agenda item we don't have "
+                    "(no vendor or amount).")
+    resp = jsonify(body)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
 @app.route('/data')
 def data_page():
     db = get_db()
@@ -2534,6 +2713,24 @@ def rss_feed():
 @app.errorhandler(404)
 def page_not_found(e):
     return render_template('404.html'), 404
+
+
+# ─── Claude connector (MCP) and the public database download ───
+
+from mcp_server import bp as mcp_bp  # noqa: E402
+app.register_blueprint(mcp_bp)
+
+PUBLIC_DB = os.path.join(os.path.dirname(__file__), "public", "executive_council_public.db.gz")
+
+
+@app.route('/download/executive_council.db.gz')
+def download_db():
+    """Nightly copy of the database without subscriber tables (built by export_public_db.py)."""
+    from flask import send_file
+    if not os.path.exists(PUBLIC_DB):
+        abort(404)
+    return send_file(PUBLIC_DB, mimetype="application/gzip", as_attachment=True,
+                     download_name="executive_council.db.gz", max_age=3600)
 
 
 if __name__ == '__main__':
