@@ -450,7 +450,8 @@ def update_minutes_and_votes():
         subprocess.run([py, str(here / "download_minutes.py"), "--recent"], check=True, timeout=600)
         c = sqlite3.connect(DB_PATH)
         new = c.execute("""SELECT m.meeting_date FROM meeting_downloads md JOIN meetings m ON m.id = md.meeting_id
-                           WHERE md.doc_type='minutes' AND md.meeting_id NOT IN
+                           WHERE md.doc_type='minutes' AND m.meeting_date >= date('now','-120 days')
+                           AND md.meeting_id NOT IN
                            (SELECT DISTINCT meeting_id FROM council_actions)""").fetchall()
         c.close()
         for (d,) in new:

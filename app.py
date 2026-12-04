@@ -1254,6 +1254,32 @@ def _send_email(to, subject, html, text):
 
 SITE_URL = "https://executivecouncilnh.com"
 
+TURNSTILE_SITE_KEY = os.environ.get('TURNSTILE_SITE_KEY', '')
+TURNSTILE_SECRET_KEY = os.environ.get('TURNSTILE_SECRET_KEY', '')
+
+
+@app.context_processor
+def inject_turnstile():
+    return {'turnstile_site_key': TURNSTILE_SITE_KEY}
+
+
+def turnstile_ok():
+    """Verify the Cloudflare Turnstile token on forms that send email (signup, password reset).
+    Bots were using /register to send our verification email to strangers (777 fake signups, Nov 2026)."""
+    if not TURNSTILE_SECRET_KEY:
+        return True
+    import json, urllib.parse, urllib.request
+    token = request.form.get('cf-turnstile-response', '')
+    if not token:
+        return False
+    data = urllib.parse.urlencode({'secret': TURNSTILE_SECRET_KEY, 'response': token,
+                                   'remoteip': request.headers.get('CF-Connecting-IP', request.remote_addr)}).encode()
+    try:
+        with urllib.request.urlopen('https://challenges.cloudflare.com/turnstile/v0/siteverify', data, timeout=10) as r:
+            return bool(json.load(r).get('success'))
+    except Exception:
+        return False
+
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():
@@ -1265,7 +1291,9 @@ def register():
         email = request.form.get('email', '').strip().lower()
         password = request.form.get('password', '')
         confirm = request.form.get('confirm', '')
-        if not email or '@' not in email:
+        if not turnstile_ok():
+            error = 'Verification failed. Please try again.'
+        elif not email or '@' not in email:
             error = 'Valid email required.'
         elif len(password) < 8:
             error = 'Password must be at least 8 characters.'
@@ -1384,7 +1412,7 @@ def forgot_password():
         email = request.form.get('email', '').strip().lower()
         db = get_db()
         user = db.execute("SELECT id FROM users WHERE email = ? AND is_active = 1", (email,)).fetchone()
-        if user:
+        if user and turnstile_ok():
             token = secrets.token_urlsafe(32)
             expires = (datetime.now().replace(microsecond=0) + timedelta(hours=1)).isoformat()
             db.execute("UPDATE users SET reset_token = ?, reset_token_expires = ? WHERE id = ?",
