@@ -1,46 +1,68 @@
 {% extends "base.html" %}
-{% block title %}Departments — NH Executive Council{% endblock %}
+{% import "_macros.html" as ui %}
+{% block title %}State departments and agencies &middot; Granite State G&amp;C Tracker{% endblock %}
+{% block description %}Every New Hampshire department and agency that has brought items to the Governor and Executive Council since 2012, with item counts and dollar totals.{% endblock %}
+
+{% macro sortlink(key, label) -%}
+{%- set args = request.args.to_dict() -%}{%- set _ = args.update({'sort': key}) -%}
+<a href="?{{ args|urlencode }}" class="{{ 'sorted' if sort == key }}">{{ label }}{% if sort == key %} &darr;{% endif %}</a>
+{%- endmacro %}
+
+{% block hero %}
+{{ ui.phead("Departments", crumbs=[("Home","/"),("Departments",None)],
+   lede="Each state department and agency that has put items before the Governor and Council, with how many items and how many dollars.") }}
+{% endblock %}
 
 {% block content %}
+<div class="wrap page stack">
 
-<div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
-    <div>
-        <h1 class="text-2xl font-extrabold text-slate-900 tracking-tight">Departments</h1>
-        <p class="text-sm text-slate-500 mt-1">{{ total }} departments{% if search_q %} matching "{{ search_q }}"{% endif %} ranked by total contract and grant spending</p>
+  <form class="filters" method="get" action="/departments" role="search">
+    <div class="field grow">
+      <label for="dq">Department name</label>
+      <input class="input" id="dq" type="search" name="q" value="{{ search_q }}" placeholder="e.g. Corrections, Health, Transportation">
     </div>
-    <form action="/departments" method="get" class="flex items-center gap-2">
-        <input type="text" name="q" value="{{ search_q }}" placeholder="Search departments..." class="form-input" style="width:220px;">
-        <button type="submit" class="btn btn-primary btn-sm">Search</button>
-    </form>
-</div>
+    {% if sort != 'amount' %}<input type="hidden" name="sort" value="{{ sort }}">{% endif %}
+    <button class="btn" type="submit">Filter</button>
+    {% if search_q %}<a class="btn btn-ghost" href="/departments">Clear</a>{% endif %}
+  </form>
 
-<div class="card">
-    <div class="table-wrap">
-        <table class="data-table">
-            <thead>
-                <tr>
-                    <th>Department</th>
-                    <th class="text-right">Items</th>
-                    <th class="text-right hide-mobile">Meetings</th>
-                    <th class="text-right">Total Spending</th>
-                    <th class="hide-mobile">First Seen</th>
-                    <th class="hide-mobile">Last Seen</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for d in departments %}
-                <tr class="clickable-row" onclick="window.location='/department/{{ d.department|urlencode }}'">
-                    <td><a href="/department/{{ d.department|urlencode }}">{{ d.department }}</a></td>
-                    <td class="text-right font-mono text-sm text-slate-500">{{ "{:,}".format(d.item_count) }}</td>
-                    <td class="text-right font-mono text-sm text-slate-500 hide-mobile">{{ d.meetings }}</td>
-                    <td class="text-right font-mono text-sm font-bold text-slate-900">{{ d.total_amount|currency }}</td>
-                    <td class="font-mono text-sm text-slate-500 hide-mobile">{{ d.first_seen|compact_date }}</td>
-                    <td class="font-mono text-sm text-slate-500 hide-mobile">{{ d.last_seen|compact_date }}</td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-    </div>
-</div>
+  {% if departments %}
+  <div class="tbl-wrap">
+    <table class="tbl">
+      <thead><tr>
+        <th>{{ sortlink('name', 'Department') }}</th>
+        <th class="num hide-sm">{{ sortlink('items', 'Items') }}</th>
+        <th class="num">{{ sortlink('amount', 'Total value') }}</th>
+        <th class="hide-sm" style="width:22%">Share of value</th>
+        <th class="hide-sm">Since</th>
+        <th class="hide-sm">{{ sortlink('recent', 'Last meeting') }}</th>
+      </tr></thead>
+      <tbody>
+      {% set top = (departments|map(attribute='total_amount')|max) or 1 %}
+      {% for d in departments %}
+        <tr>
+          <td><a href="/department/{{ d.department|urlencode }}">{{ d.department|dept }}</a><div class="tiny muted show-sm">{{ "{:,}".format(d.item_count) }} items &middot; last {{ d.last_seen|compact_date }}</div></td>
+          <td class="num hide-sm">{{ "{:,}".format(d.item_count) }}</td>
+          <td class="num">{{ d.total_amount|currency if d.total_amount else '' }}</td>
+          <td class="hide-sm" style="vertical-align:middle"><div class="bar"><i style="width:{{ (100 * (d.total_amount or 0) / top)|round(1) }}%"></i></div></td>
+          <td class="hide-sm small muted">{{ (d.first_seen or '')[:4] }}</td>
+          <td class="small nowrap hide-sm">{{ d.last_seen|short_date }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="tiny muted">{{ total }} departments{% if search_q %} matching &ldquo;{{ search_q }}&rdquo;{% endif %}, {{ grand_total|currency }} in all. Spelling variants of the same department are merged. Totals add every dollar figure on the agenda, and an amendment is counted at its new contract total. Items with no department listed are left out.</p>
+  {% else %}
+  <div class="empty">No department matches &ldquo;{{ search_q }}&rdquo;. <a href="/search?q={{ search_q|urlencode }}">Search every agenda item</a> instead.</div>
+  {% endif %}
 
+</div>
+{% endblock %}
+
+{% block head %}
+<style>
+  .show-sm { display: none; }
+  @media (max-width: 720px) { .show-sm { display: block; } }
+</style>
 {% endblock %}

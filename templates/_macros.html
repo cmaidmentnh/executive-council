@@ -1,0 +1,69 @@
+{# Shared UI pieces. Import with: {% import "_macros.html" as ui %} #}
+
+{% macro tag(outcome) -%}
+{%- if outcome -%}
+{%- set label = {'denied':'Failed','not_used':'Not used','approved':'Approved','tabled':'Tabled','withdrawn':'Withdrawn','confirmed':'Confirmed','nominated':'Nominated','accepted':'Accepted'}.get(outcome, outcome|replace('_',' ')|title) -%}
+<span class="tag tag-{{ outcome }}">{{ label }}</span>
+{%- endif -%}
+{%- endmacro %}
+
+{% macro party(p) -%}
+<span class="party party-{{ (p or '')|lower }}" title="{{ {'R':'Republican','D':'Democrat'}.get(p, p) }}">{{ p }}</span>
+{%- endmacro %}
+
+{# rows: list of {'last','vote'} ordered by district #}
+{% macro votes(rows) -%}
+{%- if rows -%}
+<span class="votes" role="img" aria-label="{% for v in rows %}{{ v.last }} {{ v.vote }}{{ ', ' if not loop.last }}{% endfor %}">
+{%- for v in rows %}<i class="{{ v.vote }}" title="{{ v.last }}: {{ v.vote }}"></i>{% endfor -%}
+</span>
+{%- endif -%}
+{%- endmacro %}
+
+{% macro votes_legend() -%}
+<div class="votes-legend"><span><span class="votes"><i></i></span>Yes</span><span><span class="votes"><i class="no"></i></span>No</span><span><span class="votes"><i class="abstain"></i></span>Abstain</span><span class="faint">Squares run District 1 to 5</span></div>
+{%- endmacro %}
+
+{% macro flags(item, late_ok=True) -%}
+{%- if item.is_late_item and late_ok %} <span class="tag tag-late">Late</span>{% endif -%}
+{%- if item.is_tabled %} <span class="tag tag-tabled">Tabled</span>{% endif -%}
+{%- if item.description and 'sole source' in item.description|lower %} <span class="tag tag-sole">Sole source</span>{% endif -%}
+{%- endmacro %}
+
+{# Pager: page, pages, endpoint args preserved via request.args #}
+{% macro pager(page, pages, total=None, noun='results') -%}
+{%- if pages and pages > 1 -%}
+{%- set args = request.args.to_dict() -%}
+<nav class="pager" aria-label="Pages">
+  <span>{% if total is not none %}{{ "{:,}".format(total) }} {{ noun }} &middot; {% endif %}Page {{ page }} of {{ pages }}</span>
+  <span class="pages">
+    {%- if page > 1 %}{% set _ = args.update({'page': page - 1}) %}<a href="?{{ args|urlencode }}" aria-label="Previous">&larr;</a>{% endif -%}
+    {%- for p in range([1, page - 2]|max, [pages, page + 2]|min + 1) -%}
+      {%- if p == page %}<span class="cur">{{ p }}</span>{% else %}{% set _ = args.update({'page': p}) %}<a href="?{{ args|urlencode }}">{{ p }}</a>{% endif -%}
+    {%- endfor -%}
+    {%- if page < pages %}{% set _ = args.update({'page': page + 1}) %}<a href="?{{ args|urlencode }}" aria-label="Next">&rarr;</a>{% endif -%}
+  </span>
+</nav>
+{%- endif -%}
+{%- endmacro %}
+
+{% macro phead(title, crumbs=[], lede=None) -%}
+<section class="phead">
+  <div class="phead-inner">
+    {% if crumbs %}<div class="crumbs">{% for c in crumbs %}{% if c[1] %}<a href="{{ c[1] }}">{{ c[0] }}</a>{% else %}{{ c[0] }}{% endif %}{% if not loop.last %}<span>/</span>{% endif %}{% endfor %}</div>{% endif %}
+    <h1>{{ title }}</h1>
+    {% if lede %}<p class="lede">{{ lede }}</p>{% endif %}
+    {{ caller() if caller }}
+  </div>
+</section>
+{%- endmacro %}
+
+{% macro icon(name) -%}
+{%- if name == 'pdf' -%}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/></svg>
+{%- elif name == 'download' -%}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+{%- elif name == 'rss' -%}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M5 5a14 14 0 0 1 14 14M5 11a8 8 0 0 1 8 8"/><circle cx="6" cy="18" r="1.4" fill="currentColor"/></svg>
+{%- elif name == 'bell' -%}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15zM10 21h4"/></svg>
+{%- elif name == 'external' -%}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v6H4V6h6"/></svg>
+{%- elif name == 'arrow' -%}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5"/></svg>
+{%- endif -%}
+{%- endmacro %}

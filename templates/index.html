@@ -1,289 +1,147 @@
 {% extends "base.html" %}
-{% block title %}Granite State G&C Tracker — NH Executive Council Meetings, Votes & Contracts (2012-2026){% endblock %}
+{% import "_macros.html" as ui %}
+{% block title %}Granite State G&amp;C Tracker: NH Executive Council Contracts, Votes and Appointments{% endblock %}
 
-{% block content %}
-
-<!-- Hero search -->
-<div class="text-center py-12 sm:py-12 py-8 -mt-8 mb-8 border-b border-slate-200 bg-slate-50 -mx-3 sm:-mx-6 px-3 sm:px-6 rounded-b-lg">
-    <h1 class="text-3xl font-extrabold text-slate-900 tracking-tight">Granite State G&amp;C Tracker</h1>
-    <p class="text-xs text-slate-400 mt-1">An unofficial resource for NH Executive Council data</p>
-    <p class="text-slate-500 mt-1 text-sm">Search 14 years of meetings, contracts, votes and appointments.</p>
-    <form action="/search" method="get" class="max-w-xl mx-auto mt-6 flex gap-2">
-        <input type="text" name="q" placeholder="Search contracts, vendors, departments..."
-               class="flex-1 px-4 py-3 text-sm border-2 border-slate-200 rounded-lg font-[var(--font-sans)] outline-none focus:border-blue-500 bg-white"
-               autofocus>
-        <button type="submit" class="px-6 py-3 bg-blue-600 text-white font-semibold text-sm rounded-lg hover:bg-blue-700 transition-colors">Search</button>
+{% block hero %}
+<section class="hero grain">
+  <div class="hero-photo" aria-hidden="true"></div>
+  <div class="hero-inner">
+    <div class="crumbs">New Hampshire Governor and Executive Council</div>
+    <h1>Every contract, appointment and vote since {{ stats.first_year }}.</h1>
+    <p class="hero-lede">Search what the Governor and Council approved, which vendors got the money, and which councilors voted no.</p>
+    <form class="hero-search" action="/search" method="get" role="search">
+      <label class="sr-only" for="hq">Search</label>
+      <input id="hq" type="search" name="q" placeholder="A vendor, department, town or person">
+      <button type="submit">Search</button>
     </form>
-</div>
-
-<!-- Stats bar -->
-<div class="stat-grid mb-8">
-    <div class="stat-cell">
-        <div class="stat-label">Meetings</div>
-        <div class="stat-value">{{ "{:,}".format(stats.meetings) }}</div>
+    <p class="hero-hints">Try <a href="/search?q=sole+source">sole source</a>, <a href="/search?q=Gordon-Darby">Gordon-Darby</a>, <a href="/department/Department%20of%20Corrections">Corrections</a> or <a href="/contested">this term's split votes</a>.</p>
+  </div>
+  <div class="hero-stats">
+    <div class="wrap">
+      <div class="hero-stat"><b>{{ "{:,}".format(stats.meetings) }}</b><span>Meetings</span></div>
+      <div class="hero-stat"><b>{{ "{:,}".format(stats.agenda_items) }}</b><span>Agenda items</span></div>
+      <div class="hero-stat"><b>{{ "{:,}".format(stats.vote_records) }}</b><span>Recorded votes</span></div>
+      <div class="hero-stat"><b>{{ "{:,}".format(stats.pdfs) }}</b><span>Source documents</span></div>
     </div>
-    <div class="stat-cell">
-        <div class="stat-label">Agenda Items</div>
-        <div class="stat-value">{{ "{:,}".format(stats.agenda_items) }}</div>
-    </div>
-    <div class="stat-cell">
-        <div class="stat-label">Contract Value</div>
-        <div class="stat-value">{{ stats.total_spending|currency }}</div>
-    </div>
-    <div class="stat-cell">
-        <div class="stat-label">Contested Votes</div>
-        <div class="stat-value text-red-600">{{ "{:,}".format(stats.contested) }}</div>
-    </div>
-    <div class="stat-cell">
-        <div class="stat-label">Documents</div>
-        <div class="stat-value">{{ "{:,}".format(stats.pdfs) }}</div>
-    </div>
-</div>
-
-<!-- Spending by year chart -->
-{% if yearly_spending %}
-<div class="card mb-8">
-    <div class="card-header">
-        <span class="card-title">Annual Contract & Grant Spending</span>
-    </div>
-    <div class="card-body" style="height:280px;">
-        <canvas id="spendingChart"></canvas>
-    </div>
-</div>
-{% endif %}
-
-<!-- Main: two columns -->
-<div class="grid grid-cols-1 lg:grid-cols-5 gap-6 items-start">
-
-    <!-- LEFT: Latest + Recent (3 cols) -->
-    <div class="lg:col-span-3 space-y-6">
-
-        <!-- Latest meeting featured -->
-        {% if latest %}
-        <div class="card">
-            <div class="card-header">
-                <span class="card-title">Latest Meeting</span>
-                <a href="/meeting/{{ latest.id }}" class="card-link">Full agenda &rarr;</a>
-            </div>
-            <div class="card-body">
-                <a href="/meeting/{{ latest.id }}" class="text-lg font-bold text-slate-900 hover:text-blue-600 no-underline">
-                    {{ latest.meeting_date|short_date }}
-                </a>
-                {% if latest.votes == 0 %}
-                <span class="badge badge-withdrawn ml-2">Pending</span>
-                {% endif %}
-
-                <div class="flex flex-wrap gap-4 sm:gap-6 mt-4">
-                    <div>
-                        <div class="stat-label">Items</div>
-                        <div class="font-mono text-xl font-bold text-slate-900">{{ latest.item_count }}</div>
-                    </div>
-                    <div>
-                        <div class="stat-label">Votes</div>
-                        <div class="font-mono text-xl font-bold text-slate-900">{{ latest.votes }}</div>
-                    </div>
-                    {% if latest.contested > 0 %}
-                    <div>
-                        <div class="stat-label">Contested</div>
-                        <div class="font-mono text-xl font-bold text-red-600">{{ latest.contested }}</div>
-                    </div>
-                    {% endif %}
-                    {% if latest.total_value %}
-                    <div>
-                        <div class="stat-label">Total Value</div>
-                        <div class="font-mono text-xl font-bold text-slate-900">{{ latest.total_value|currency }}</div>
-                    </div>
-                    {% endif %}
-                    {% if latest.confirmations > 0 %}
-                    <div>
-                        <div class="stat-label">Confirmations</div>
-                        <div class="font-mono text-xl font-bold text-blue-600">{{ latest.confirmations }}</div>
-                    </div>
-                    {% endif %}
-                </div>
-            </div>
-        </div>
-        {% endif %}
-
-        <!-- Recent meetings -->
-        <div class="card">
-            <div class="card-header">
-                <span class="card-title">Recent Meetings</span>
-                <a href="/meetings" class="card-link">All meetings &rarr;</a>
-            </div>
-            <div class="divide-y divide-slate-100">
-                {% for m in recent %}
-                <a href="/meeting/{{ m.id }}" class="flex items-center justify-between px-5 py-3 hover:bg-blue-50 no-underline transition-colors">
-                    <div class="flex items-center gap-3">
-                        <span class="font-mono text-sm font-semibold text-slate-900">{{ m.meeting_date|short_date }}</span>
-                        <span class="text-xs text-slate-400">{{ m.item_count }} items</span>
-                    </div>
-                    <div>
-                        {% if m.votes == 0 %}
-                        <span class="text-xs text-slate-400 italic">pending</span>
-                        {% elif m.contested > 0 %}
-                        <span class="badge badge-denied">{{ m.contested }} contested</span>
-                        {% else %}
-                        <span class="text-xs text-slate-400">unanimous</span>
-                        {% endif %}
-                    </div>
-                </a>
-                {% endfor %}
-            </div>
-        </div>
-    </div>
-
-    <!-- RIGHT: Council + Contested (2 cols) -->
-    <div class="lg:col-span-2 space-y-6">
-
-        <!-- Current council -->
-        <div class="card">
-            <div class="card-header">
-                <span class="card-title">Current Council</span>
-                <a href="/councilors" class="card-link">All &rarr;</a>
-            </div>
-            <div class="divide-y divide-slate-100">
-                {% for c in councilors %}
-                <a href="/councilor/{{ c.id }}" class="flex items-center justify-between px-5 py-3 hover:bg-blue-50 no-underline transition-colors">
-                    <div class="flex items-center gap-2">
-                        <span class="badge badge-{{ c.party|lower }}">{{ c.party }}</span>
-                        <span class="font-semibold text-sm text-slate-900">{{ c.name }}</span>
-                        <span class="text-xs text-slate-400">D{{ c.district }}</span>
-                    </div>
-                    <span class="font-mono text-xs text-slate-400">
-                        {{ c.no_votes }} no ({{ "%.1f"|format(100 * c.no_votes / c.total_votes if c.total_votes else 0) }}%)
-                    </span>
-                </a>
-                {% endfor %}
-            </div>
-        </div>
-
-        <!-- Recent contested -->
-        <div class="card">
-            <div class="card-header">
-                <span class="card-title">Recent Contested Votes</span>
-                <a href="/contested" class="card-link">All &rarr;</a>
-            </div>
-            <div class="divide-y divide-slate-100">
-                {% for v in recent_contested %}
-                <a href="{% if v.item_id %}/item/{{ v.item_id }}{% else %}/meeting/{{ v.meeting_id }}{% endif %}" class="block px-5 py-3 hover:bg-blue-50 no-underline transition-colors">
-                    <div class="flex justify-between items-center">
-                        <span class="font-mono text-xs text-slate-400">{{ v.meeting_date|compact_date }} #{{ v.item_number or '?' }}</span>
-                        {% if v.outcome %}
-                        <span class="badge badge-{{ v.outcome }}">{{ v.outcome }}</span>
-                        {% endif %}
-                    </div>
-                    <div class="text-sm text-slate-600 mt-1 truncate">{{ v.description[:140] if v.description else '' }}</div>
-                    <div class="dissent-tag mt-1">
-                        <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clip-rule="evenodd"/></svg>
-                        {{ v.dissenting_votes|clean_dissenters }}
-                    </div>
-                </a>
-                {% endfor %}
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- Top Vendors -->
-{% if top_vendors %}
-<div class="card mt-8">
-    <div class="card-header">
-        <span class="card-title">Top Vendors by Total Contract Value</span>
-        <a href="/vendors" class="card-link">All vendors &rarr;</a>
-    </div>
-    <div class="divide-y divide-slate-100">
-        {% for v in top_vendors %}
-        <a href="/vendor/{{ v.vendor|urlencode }}" class="flex items-center justify-between px-4 sm:px-5 py-3 hover:bg-blue-50 no-underline transition-colors gap-2">
-            <div class="flex items-center gap-2 sm:gap-3 min-w-0">
-                <span class="font-mono text-xs font-bold text-slate-300">{{ loop.index }}</span>
-                <span class="text-sm font-semibold text-slate-900 truncate">{{ v.vendor }}</span>
-                <span class="text-xs text-slate-400 hidden sm:inline">{{ v.items }} items</span>
-            </div>
-            <span class="font-mono text-sm font-bold text-slate-900 flex-shrink-0">{{ v.total|currency }}</span>
-        </a>
-        {% endfor %}
-    </div>
-</div>
-{% endif %}
-
-<!-- Quick nav cards -->
-<div class="grid grid-cols-2 md:grid-cols-5 gap-4 mt-10">
-    <a href="/items" class="card text-center py-5 px-4 hover:border-blue-500 transition-colors no-underline">
-        <div class="font-bold text-slate-900">All Items</div>
-        <div class="text-xs text-slate-400 mt-1">{{ "{:,}".format(stats.agenda_items) }} agenda items</div>
-    </a>
-    <a href="/vendors" class="card text-center py-5 px-4 hover:border-blue-500 transition-colors no-underline">
-        <div class="font-bold text-slate-900">Vendors</div>
-        <div class="text-xs text-slate-400 mt-1">{{ "{:,}".format(stats.vendors) }} companies</div>
-    </a>
-    <a href="/departments" class="card text-center py-5 px-4 hover:border-blue-500 transition-colors no-underline">
-        <div class="font-bold text-slate-900">Departments</div>
-        <div class="text-xs text-slate-400 mt-1">State agency spending</div>
-    </a>
-    <a href="/nominations" class="card text-center py-5 px-4 hover:border-blue-500 transition-colors no-underline">
-        <div class="font-bold text-slate-900">Personnel</div>
-        <div class="text-xs text-slate-400 mt-1">Nominations &amp; confirmations</div>
-    </a>
-    <a href="/contested" class="card text-center py-5 px-4 hover:border-blue-500 transition-colors no-underline">
-        <div class="font-bold text-slate-900">Contested Votes</div>
-        <div class="text-xs text-slate-400 mt-1">{{ "{:,}".format(stats.contested) }} dissenting votes</div>
-    </a>
-</div>
-
+  </div>
+</section>
 {% endblock %}
 
-{% block scripts %}
-{% if yearly_spending %}
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<script>
-new Chart(document.getElementById('spendingChart'), {
-    type: 'bar',
-    data: {
-        labels: [{% for y in yearly_spending %}'{{ y.year }}'{% if not loop.last %},{% endif %}{% endfor %}],
-        datasets: [{
-            label: 'Spending',
-            data: [{% for y in yearly_spending %}{{ y.spending }}{% if not loop.last %},{% endif %}{% endfor %}],
-            backgroundColor: 'rgba(59, 130, 246, 0.7)',
-            borderRadius: 4,
-        }]
-    },
-    options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-            legend: { display: false },
-            tooltip: {
-                callbacks: {
-                    label: function(ctx) {
-                        let v = ctx.parsed.y;
-                        if (v >= 1e9) return '$' + (v/1e9).toFixed(1) + 'B';
-                        if (v >= 1e6) return '$' + (v/1e6).toFixed(0) + 'M';
-                        return '$' + v.toLocaleString();
-                    }
-                }
-            }
-        },
-        scales: {
-            y: {
-                beginAtZero: true,
-                ticks: {
-                    callback: function(v) {
-                        if (v >= 1e9) return '$' + (v/1e9).toFixed(0) + 'B';
-                        if (v >= 1e6) return '$' + (v/1e6).toFixed(0) + 'M';
-                        return '$' + v;
-                    },
-                    font: { family: 'JetBrains Mono', size: 11 }
-                },
-                grid: { color: 'rgba(0,0,0,0.04)' }
-            },
-            x: {
-                ticks: { font: { family: 'JetBrains Mono', size: 11 } },
-                grid: { display: false }
-            }
-        }
-    }
-});
-</script>
-{% endif %}
+{% block content %}
+<div class="wrap page stack">
+
+  <div class="grid-main">
+    {# ---- Latest agenda ---- #}
+    {% if latest %}
+    <section class="panel accent-gold">
+      <div class="panel-head">
+        <h2>Latest agenda &middot; {{ latest.meeting_date|short_date }}</h2>
+        <a class="more" href="/meeting/{{ latest.id }}">Full agenda &rarr;</a>
+      </div>
+      <div class="panel-body" style="padding-bottom:6px">
+        <div class="row" style="gap:28px">
+          <div><div class="eyebrow">Items</div><div class="num" style="font-size:22px;font-weight:600">{{ latest.item_count }}</div></div>
+          {% if latest.total_value %}<div><div class="eyebrow">Dollar value</div><div class="num" style="font-size:22px;font-weight:600">{{ latest.total_value|currency }}</div></div>{% endif %}
+          {% if latest.late and late_ok %}<div><div class="eyebrow">Late items</div><div class="num" style="font-size:22px;font-weight:600;color:var(--amber)">{{ latest.late }}</div></div>{% endif %}
+          {% if latest.sole %}<div><div class="eyebrow">Sole source</div><div class="num red" style="font-size:22px;font-weight:600">{{ latest.sole }}</div></div>{% endif %}
+          <div><div class="eyebrow">Votes</div><div style="font-size:15px;padding-top:4px" class="{{ 'green' if latest.votes else 'muted' }}">{{ 'Recorded' if latest.votes else 'Posted with the minutes' }}</div></div>
+        </div>
+        <p class="eyebrow" style="margin:22px 0 2px">Largest items</p>
+      </div>
+      <div class="list">
+        {% for it in latest_items %}
+        <a class="list-row" href="/item/{{ it.id }}">
+          <div style="min-width:0">
+            <div class="t truncate">{{ it.vendor or it.description|item_title }}</div>
+            <div class="s truncate">#{{ it.item_number }}{{ it.sub_item or '' }} &middot; {{ it.department|dept }}{{ ui.flags(it, late_ok) }}</div>
+          </div>
+          <span class="num nowrap" style="font-weight:600">{{ it.amount|currency }}</span>
+        </a>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
+    {# ---- The council ---- #}
+    <section class="panel">
+      <div class="panel-head">
+        <h2>The Council, this term</h2>
+        <a class="more" href="/councilors">Records &rarr;</a>
+      </div>
+      <div class="panel-body">
+        {% set maxno = (tallies|map(attribute='no')|max) or 1 %}
+        {% for c in tallies %}
+        <a href="/councilor/{{ c.id }}" class="barrow" style="color:inherit;text-decoration:none">
+          <span class="row" style="gap:10px;flex-wrap:nowrap">{{ ui.party(c.party) }}<b style="color:var(--ink)">{{ c.name }}</b><span class="faint small">D{{ c.district }}</span></span>
+          <span class="num small"><b class="red">{{ c.no }}</b> <span class="muted">no</span>{% if c.lone %} &middot; {{ c.lone }} <span class="muted">alone</span>{% endif %}</span>
+          <span class="bar red"><i style="width:{{ (100 * c.no / maxno)|round(1) }}%"></i></span>
+        </a>
+        {% endfor %}
+        <p class="tiny muted" style="margin:14px 0 0">No votes cast since January 8, 2025. "Alone" counts votes where that councilor was the only no.</p>
+      </div>
+    </section>
+  </div>
+
+  {# ---- Split votes ---- #}
+  <section>
+    <div class="section-title"><h2>Recent split votes</h2><a href="/contested">All split votes &rarr;</a></div>
+    <div class="tbl-wrap" style="border:0;border-left:0">
+      <table class="tbl">
+        <thead><tr><th>Date</th><th>Vote</th><th>What it was</th><th class="num hide-sm">Amount</th><th class="hide-sm">Result</th></tr></thead>
+        <tbody>
+        {% for v in split %}
+          <tr>
+            <td class="nowrap"><a href="/meeting/{{ v.meeting_id }}">{{ v.meeting_date|short_date }}</a><div class="faint tiny">#{{ v.item_number }}</div></td>
+            <td>{{ ui.votes(split_votes.get(v.action_id)) }}<div class="tiny red" style="margin-top:4px">{{ split_votes.get(v.action_id, [])|selectattr('vote','equalto','no')|map(attribute='last')|join(', ') }}</div></td>
+            <td class="desc"><a href="{{ '/item/%s'|format(v.item_id) if v.item_id else '/meeting/%s'|format(v.meeting_id) }}" style="font-weight:400;color:var(--text)"><span class="clamp-2">{% if v.vendor %}<b style="color:var(--ink)">{{ v.vendor }}.</b> {% endif %}{{ v.description|replace('FAILED - ','') }}</span></a></td>
+            <td class="num hide-sm">{{ v.amount|currency if v.amount else '' }}</td>
+            <td class="hide-sm">{{ ui.tag(v.outcome) }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div style="margin-top:10px">{{ ui.votes_legend() }}</div>
+  </section>
+
+  <div class="grid-2">
+    {# ---- Spending by year ---- #}
+    <section class="panel">
+      <div class="panel-head"><h2>Dollar value on the agenda, by year</h2></div>
+      <div class="panel-body">
+        <div class="cols">
+          {% for y in yearly %}
+          <a href="/items?year={{ y.year }}&amp;sort=amount" title="{{ y.year }}: {{ y.spending|currency }} across {{ '{:,}'.format(y.items) }} items">
+            <i style="height:{{ (100 * (y.spending or 0) / ymax)|round(1) }}%"></i><small>{{ y.year[2:] }}</small>
+          </a>
+          {% endfor %}
+        </div>
+        <p class="tiny muted" style="margin:14px 0 0">Sum of every dollar figure on that year's agendas. An amendment is counted at its new contract total, so multi-year contracts that come back for changes are counted more than once.</p>
+      </div>
+    </section>
+
+    {# ---- Recent meetings ---- #}
+    <section class="panel">
+      <div class="panel-head"><h2>Earlier meetings</h2><a class="more" href="/meetings">All meetings &rarr;</a></div>
+      <div class="list">
+        {% for m in recent %}
+        <a class="list-row" href="/meeting/{{ m.id }}">
+          <span><span class="t">{{ m.meeting_date|short_date }}</span> <span class="s">&middot; {{ m.item_count }} items</span></span>
+          {% if not m.votes %}<span class="tag tag-pending">Votes pending</span>
+          {% elif m.contested %}<span class="tag tag-contested">{{ m.contested }} split</span>
+          {% else %}<span class="tag tag-approved">Unanimous</span>{% endif %}
+        </a>
+        {% endfor %}
+      </div>
+    </section>
+  </div>
+
+  {# ---- Follow ---- #}
+  <section class="grid-3">
+    <a class="tile" href="/register"><b>Get the agenda by email</b><span>An email when a new agenda posts, and again when late items are added.</span></a>
+    <a class="tile" href="/data"><b>Feeds and data</b><span>Filtered RSS feeds for any vendor, department or dollar amount, plus CSV downloads.</span></a>
+    <a class="tile" href="/councilors#agreement"><b>Who votes with whom</b><span>How often each pair of councilors agrees when the vote splits.</span></a>
+  </section>
+
+</div>
 {% endblock %}

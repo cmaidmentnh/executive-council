@@ -1,77 +1,116 @@
 {% extends "base.html" %}
-{% block title %}Contested Votes — NH Executive Council{% endblock %}
+{% import "_macros.html" as ui %}
+{% set period_label = 'this term' if period == 'term' else ('since 2012' if period == 'all' else 'in ' ~ period) %}
+{% block title %}Split Votes{% if councilor %}: {{ councilor }}{% endif %} — Granite State G&amp;C Tracker{% endblock %}
+{% block description %}Every New Hampshire Executive Council vote where at least one councilor voted no, with how each councilor voted, what the item was and whether it passed.{% endblock %}
+{% block head %}
+<style>
+  .only { font: 800 10px var(--display); letter-spacing: .1em; text-transform: uppercase; color: var(--red); white-space: nowrap; }
+  .show-sm-inline { display: none; }
+  @media (max-width: 720px) { .show-sm-inline { display: inline; } }
+
+  @media (max-width: 720px) {
+    .tbl.cards thead { display: none; }
+    .tbl.cards tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; padding: 12px 14px; border-bottom: 1px solid var(--rule); }
+    .tbl.cards tr:last-child { border-bottom: 0; }
+    .tbl.cards td { display: block; padding: 0; border: 0; max-width: none; }
+    .tbl.cards td.full { grid-column: 1 / -1; }
+    .tbl.cards td.end { text-align: right; grid-row: 1; grid-column: 2; }
+    .tbl.cards td.end .tiny { margin-left: auto; }
+    .tbl.cards tr.flag { box-shadow: inset 3px 0 0 var(--red); }
+    .tbl.cards tr.flag td:first-child { box-shadow: none; }
+  }
+</style>
+{% endblock %}
+
+{% block hero %}
+{% call ui.phead("Split votes", crumbs=[("Split votes", None)], lede="Every vote where at least one councilor voted no, " ~ period_label ~ (", with " ~ councilor ~ " voting no" if councilor else "") ~ ". Most items pass unanimously; these are the ones that did not.") %}
+  <div class="phead-stats">
+    <div class="phead-stat"><b>{{ "{:,}".format(oc.values()|sum) }}</b><span>Split votes</span></div>
+    <div class="phead-stat"><b>{{ "{:,}".format(oc.get('approved', 0) + oc.get('confirmed', 0) + oc.get('accepted', 0)) }}</b><span>Passed anyway</span></div>
+    <div class="phead-stat hot"><b>{{ "{:,}".format(oc.get('denied', 0)) }}</b><span>Failed</span></div>
+    {% if oc.get('tabled') %}<div class="phead-stat"><b>{{ oc.get('tabled') }}</b><span>Tabled</span></div>{% endif %}
+    <div class="phead-stat"><b>{{ "{:,}".format(lone) }}</b><span>One no vote</span></div>
+  </div>
+  <div class="phead-actions"><a class="btn btn-light btn-sm" href="/contested.csv?{{ request.args|urlencode }}">{{ ui.icon('download') }} CSV</a></div>
+{% endcall %}
+{% endblock %}
 
 {% block content %}
+<div class="wrap page stack">
 
-<div class="mb-6">
-    <h1 class="text-2xl font-extrabold text-slate-900 tracking-tight">Contested Votes</h1>
-    <p class="text-sm text-slate-500 mt-1">{{ "{:,}".format(total) }} actions where at least one councilor dissented{% if councilor %} &mdash; filtered by "{{ councilor }}"{% endif %}</p>
-</div>
-
-<!-- Outcome filter -->
-<div class="flex items-center gap-2 flex-wrap mb-4">
-    <span class="text-xs text-slate-400 mr-1">Outcome:</span>
-    <a href="/contested?councilor={{ councilor|urlencode }}" class="btn {% if not outcome_filter %}btn-primary{% else %}btn-outline{% endif %} btn-sm">All</a>
-    <a href="/contested?councilor={{ councilor|urlencode }}&outcome=denied" class="btn {% if outcome_filter == 'denied' %}btn-primary{% else %}btn-outline{% endif %} btn-sm">Denied ({{ denied_count }})</a>
-    <a href="/contested?councilor={{ councilor|urlencode }}&outcome=tabled" class="btn {% if outcome_filter == 'tabled' %}btn-primary{% else %}btn-outline{% endif %} btn-sm">Tabled ({{ tabled_count }})</a>
-    <a href="/contested?councilor={{ councilor|urlencode }}&outcome=approved" class="btn {% if outcome_filter == 'approved' %}btn-primary{% else %}btn-outline{% endif %} btn-sm">Approved ({{ approved_count }})</a>
-</div>
-
-<!-- Councilor filter -->
-<div class="flex items-center gap-2 flex-wrap mb-6">
-    <span class="text-xs text-slate-400 mr-1">Dissenter:</span>
-    <a href="/contested?outcome={{ outcome_filter }}" class="btn {% if not councilor %}btn-primary{% else %}btn-outline{% endif %} btn-sm">All</a>
-    {% for name in all_names %}
-    <a href="/contested?councilor={{ name|urlencode }}&outcome={{ outcome_filter }}" class="btn {% if councilor == name %}btn-primary{% else %}btn-outline{% endif %} btn-sm">{{ name }}</a>
-    {% endfor %}
-</div>
-
-<div class="card">
-    <div class="table-wrap">
-        <table class="data-table">
-            <thead>
-                <tr>
-                    <th>Date</th>
-                    <th class="hide-mobile">Item</th>
-                    <th>Description</th>
-                    <th class="hide-mobile">Vendor</th>
-                    <th class="text-right hide-mobile">Amount</th>
-                    <th class="text-center">Outcome</th>
-                    <th>Dissent</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for a in actions %}
-                <tr class="row-contested clickable-row" onclick="window.location='{% if a.item_id %}/item/{{ a.item_id }}{% else %}/meeting/{{ a.meeting_id }}{% endif %}'">
-                    <td class="whitespace-nowrap"><a href="/meeting/{{ a.meeting_id }}" onclick="event.stopPropagation()">{{ a.mdate|compact_date }}</a></td>
-                    <td class="font-mono text-xs font-bold text-slate-400 hide-mobile">#{{ a.item_number or '?' }}</td>
-                    <td style="max-width:300px;" class="text-[13px] truncate">{{ a.description[:200] if a.description else '' }}</td>
-                    <td class="text-xs hide-mobile">{% if a.vendor %}<a href="/vendor/{{ a.vendor|urlencode }}" onclick="event.stopPropagation()">{{ a.vendor[:25] }}</a>{% endif %}</td>
-                    <td class="text-right font-mono text-sm font-bold text-slate-900 hide-mobile">{{ a.amount|currency }}</td>
-                    <td class="text-center"><span class="badge badge-{{ a.outcome or 'approved' }}">{{ a.outcome or '?' }}</span></td>
-                    <td>
-                        <div class="dissent-tag">
-                            <svg class="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clip-rule="evenodd"/></svg>
-                            <span class="font-mono text-xs font-semibold">{{ a.dissenting_votes|clean_dissenters }}</span>
-                        </div>
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
+  <form class="filters" method="get" action="/contested">
+    <div class="field">
+      <label for="f-period">Period</label>
+      <select class="select" id="f-period" name="period">
+        <option value="term" {{ 'selected' if period == 'term' }}>This term (since {{ term_start[:4] }})</option>
+        <option value="all" {{ 'selected' if period == 'all' }}>All years</option>
+        {% for y in years %}<option value="{{ y }}" {{ 'selected' if period == y }}>{{ y }}</option>{% endfor %}
+      </select>
     </div>
-</div>
+    <div class="field grow">
+      <label for="f-c">Councilor voting no</label>
+      <select class="select" id="f-c" name="councilor">
+        <option value="">Any councilor</option>
+        <optgroup label="Current council">
+          {% for p in current %}<option value="{{ p.name }}" {{ 'selected' if councilor == p.name }}>{{ p.name }} (D{{ p.district }})</option>{% endfor %}
+        </optgroup>
+        <optgroup label="Former councilors">
+          {% for p in former %}<option value="{{ p.name }}" {{ 'selected' if councilor == p.name }}>{{ p.name }}</option>{% endfor %}
+        </optgroup>
+      </select>
+    </div>
+    <div class="field">
+      <label for="f-o">Result</label>
+      <select class="select" id="f-o" name="outcome">
+        <option value="">Any result</option>
+        {% for k, label in [('approved','Approved'),('denied','Failed'),('tabled','Tabled'),('withdrawn','Withdrawn'),('confirmed','Confirmed'),('accepted','Accepted')] %}
+        <option value="{{ k }}" {{ 'selected' if outcome == k }}>{{ label }}{% if oc.get(k) %} ({{ oc.get(k) }}){% endif %}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <button class="btn" type="submit">Apply</button>
+    {% if request.args %}<a class="btn btn-ghost" href="/contested">Reset</a>{% endif %}
+  </form>
 
-{% if total > per_page %}
-<div class="pagination">
-    {% if page > 1 %}
-    <a href="?councilor={{ councilor|urlencode }}&outcome={{ outcome_filter }}&page={{ page - 1 }}" class="page-btn">&larr; Previous</a>
+  <section>
+    {% if rows %}
+    <div class="tbl-wrap">
+      <table class="tbl cards">
+        <thead><tr><th>Date</th><th>Vote</th><th>What it was</th><th class="num hide-sm">Amount</th><th class="hide-sm">Result</th></tr></thead>
+        <tbody>
+        {% for r in rows %}
+          {% set vm = vote_map.get(r.id) %}
+          {% set nos = names[r.id] %}
+          <tr>
+            <td class="nowrap"><a href="/meeting/{{ r.meeting_id }}">{{ r.meeting_date|short_date }}</a><div class="faint tiny">{% if r.item_number %}#{{ r.item_number }}{{ r.sub_item or '' }}{% else %}{{ r.action_type|replace('_',' ')|title }}{% endif %}</div></td>
+            <td class="end" style="min-width:110px">
+              {% if vm %}{{ ui.votes(vm) }}{% endif %}
+              <div class="tiny red" style="margin-top:4px">{% if 'ALL' in nos %}All councilors{% else %}{{ nos|join(', ') }}{% endif %}</div>
+              {% if vm and nos|length == 1 %}<div class="only" style="margin-top:2px">Only no</div>{% endif %}
+            </td>
+            <td class="desc full">
+              {% if r.action_type == 'vote' %}
+              <a href="{{ '/item/%s'|format(r.item_id) if r.item_id else '/meeting/%s'|format(r.meeting_id) }}" style="font-weight:400;color:var(--text)"><span class="clamp-2">{% if r.vendor %}<b style="color:var(--ink)">{{ r.vendor|trim|trim('.') }}.</b> {% endif %}{{ (r.item_desc or r.action_desc)|item_title(160) }}</span></a>
+              {% if r.department %}<div class="tiny muted truncate" style="margin-top:3px">{{ r.department|dept }}</div>{% endif %}
+              {% else %}
+              <a href="/meeting/{{ r.meeting_id }}" style="font-weight:400;color:var(--text)"><b style="color:var(--ink)">{{ r.action_type|title }}: {{ r.person_name }}.</b> <span>{{ r.position_title }}</span></a>
+              {% endif %}
+              <div class="show-sm-inline tiny">{% if r.amount %}<span class="num">{{ r.amount|currency }}</span> {% endif %}{{ ui.tag(r.outcome) }}</div>
+            </td>
+            <td class="num hide-sm">{{ r.amount|currency if r.amount else '' }}</td>
+            <td class="hide-sm">{{ ui.tag(r.outcome) }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="row-between" style="margin-top:10px">{{ ui.votes_legend() }}<span class="tiny muted">Confirmations and a few older votes have no roll call on file; their no votes come from the minutes text.</span></div>
+    {{ ui.pager(page, pages, total, 'split votes') }}
+    {% else %}
+    <div class="empty">No split votes match these filters.{% if period != 'all' %} <a href="?{{ dict(request.args, period='all')|urlencode }}">Try all years</a>.{% endif %}</div>
     {% endif %}
-    <span class="page-info">Page {{ page }} of {{ (total / per_page)|round(0, 'ceil')|int }}</span>
-    {% if page * per_page < total %}
-    <a href="?councilor={{ councilor|urlencode }}&outcome={{ outcome_filter }}&page={{ page + 1 }}" class="page-btn">Next &rarr;</a>
-    {% endif %}
-</div>
-{% endif %}
+  </section>
 
+</div>
 {% endblock %}

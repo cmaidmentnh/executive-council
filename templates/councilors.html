@@ -1,80 +1,125 @@
 {% extends "base.html" %}
-{% block title %}Councilors — NH Executive Council{% endblock %}
+{% import "_macros.html" as ui %}
+{% block title %}Executive Councilors and How They Vote — Granite State G&amp;C Tracker{% endblock %}
+{% block description %}Voting records for every New Hampshire Executive Councilor since 2012: yes, no and abstain counts, votes cast alone, and how often each pair agrees on split votes.{% endblock %}
+{% block head %}
+<style>
+  .cmember { display: grid; grid-template-columns: minmax(0, 1.4fr) repeat(4, minmax(0, .55fr)) minmax(0, 1.2fr); gap: 4px 18px; align-items: center; padding: 15px 20px; border-top: 1px solid var(--rule); color: inherit; border-left: 3px solid transparent; margin-left: -1px; }
+  .cmember:first-of-type { border-top: 0; }
+  a.cmember:hover { background: var(--paper-2); border-left-color: var(--gold); text-decoration: none; }
+  .cmember .who b { color: var(--ink); font-size: 17px; }
+  .cmember .k { display: block; font: 800 10px var(--display); letter-spacing: .13em; text-transform: uppercase; color: var(--muted); }
+  .cmember .n { font: 600 17px/1.2 var(--mono); color: var(--ink); letter-spacing: -.02em; }
+  .cmember-head { display: grid; grid-template-columns: inherit; }
+  .matrix-wrap { overflow-x: auto; }
+  .show-sm { display: none; }
+  @media (max-width: 720px) { .show-sm { display: inline; } .matrix { min-width: 0; font-size: 13px; } .matrix th, .matrix td { padding: 9px 6px; } }
+  .matrix { width: 100%; min-width: 560px; }
+  .matrix td { font-weight: 600; }
+  .matrix td.self { background: var(--paper-3); color: var(--faint); font-weight: 400; }
+  .matrix th.rowh { white-space: nowrap; }
+  .matrix th.rowh a { color: var(--ink); }
+  @media (max-width: 900px) {
+    .cmember { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .cmember .who, .cmember .barcell { grid-column: 1 / -1; }
+  }
+</style>
+{% endblock %}
+
+{% block hero %}
+{% call ui.phead("Executive Councilors", crumbs=[("Councilors", None)], lede="How each of the five councilors has voted on contracts, appointments and other items, from recorded roll calls in the council minutes since 2012.") %}
+  <div class="phead-stats">
+    {% set t_no = tallies|sum(attribute='no') %}
+    <div class="phead-stat"><b>{{ "{:,}".format(tallies|sum(attribute='total')) }}</b><span>Votes cast this term</span></div>
+    <div class="phead-stat"><b>{{ "{:,}".format(n_split) }}</b><span>Split votes this term</span></div>
+    <div class="phead-stat"><b>{{ "{:,}".format(former|length + tallies|length) }}</b><span>Councilors since 2012</span></div>
+  </div>
+{% endcall %}
+{% endblock %}
 
 {% block content %}
+<div class="wrap page stack">
 
-<div class="mb-8">
-    <h1 class="text-2xl font-extrabold text-slate-900 tracking-tight">Executive Councilors</h1>
-    <p class="text-sm text-slate-500 mt-1">Current and historical council members with complete voting records</p>
-</div>
-
-<!-- Current Council -->
-<h2 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-4">Current Council</h2>
-<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-12">
-    {% for c in current %}
-    <a href="/councilor/{{ c.id }}" class="councilor-card">
-        <div class="party-stripe {{ c.party|lower }}"></div>
-        <div class="text-[10px] font-bold text-slate-400 uppercase tracking-wider mt-1">District {{ c.district }}</div>
-        <div class="text-base font-bold text-slate-900 mt-1">{{ c.name }}</div>
-        <span class="badge badge-{{ c.party|lower }} mt-2">{{ c.party }}</span>
-        <div class="mt-3 pt-3 border-t border-slate-100 space-y-1">
-            <div class="flex justify-between text-xs">
-                <span class="text-slate-400">Total votes</span>
-                <span class="font-mono font-semibold text-slate-600">{{ "{:,}".format(c.total_votes) }}</span>
-            </div>
-            <div class="flex justify-between text-xs">
-                <span class="text-slate-400">Yes</span>
-                <span class="font-mono font-semibold text-green-600">{{ "{:,}".format(c.yes_votes) }}</span>
-            </div>
-            <div class="flex justify-between text-xs">
-                <span class="text-slate-400">No (dissents)</span>
-                <span class="font-mono font-semibold text-red-600">
-                    {{ c.no_votes }}
-                    ({{ "%.1f"|format(100 * c.no_votes / c.total_votes if c.total_votes else 0) }}%)
-                </span>
-            </div>
-            {% if c.abstain_votes %}
-            <div class="flex justify-between text-xs">
-                <span class="text-slate-400">Abstain</span>
-                <span class="font-mono font-semibold text-slate-500">{{ c.abstain_votes }}</span>
-            </div>
-            {% endif %}
-        </div>
+  {# ---- Current council ---- #}
+  <section class="panel">
+    <div class="panel-head">
+      <h2>The current council</h2>
+      <span class="tiny muted">Votes since {{ term_start|short_date }}, through {{ last_vote|short_date }}</span>
+    </div>
+    {% set maxno = (tallies|map(attribute='no')|max) or 1 %}
+    {% for c in tallies %}
+    <a class="cmember" href="/councilor/{{ c.id }}">
+      <div class="who">
+        <div class="row" style="gap:10px;flex-wrap:nowrap">{{ ui.party(c.party) }}<b>{{ c.name }}</b></div>
+        <div class="tiny muted" style="margin-top:4px">District {{ c.district }} &middot; {{ 'Republican' if c.party == 'R' else 'Democrat' if c.party == 'D' else c.party }} &middot; Serving since {{ c.career.first[:4] if c.career else '' }}{% if c.career and c.career.spans|length > 1 %} ({% for s in c.career.spans %}{{ s[0] }}&ndash;{{ s[1] or 'now' }}{{ ', ' if not loop.last }}{% endfor %}){% endif %}</div>
+      </div>
+      <div><span class="k">Yes</span><span class="n">{{ "{:,}".format(c.yes or 0) }}</span></div>
+      <div><span class="k">No</span><span class="n red">{{ "{:,}".format(c.no or 0) }}</span></div>
+      <div><span class="k">Abstain</span><span class="n">{{ "{:,}".format(c.abstain or 0) }}</span></div>
+      <div><span class="k" title="Votes where this councilor was the only no">Only no</span><span class="n">{{ c.lone }}</span></div>
+      <div class="barcell">
+        <span class="k">No votes this term{% if c.career %} &middot; <span style="letter-spacing:.05em">{{ "{:,}".format(c.career.no) }} career</span>{% endif %}</span>
+        <div class="bar red" style="margin-top:7px"><i style="width:{{ (100 * (c.no or 0) / maxno)|round(1) }}%"></i></div>
+      </div>
     </a>
     {% endfor %}
-</div>
+    <div class="panel-foot tiny muted">"Only no" counts votes where that councilor was the sole no. Career totals run from January 2012, when recorded roll calls in this database begin.</div>
+  </section>
 
-<!-- Historical -->
-<h2 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-4">Historical Councilors</h2>
-<div class="card">
-    <div class="table-wrap">
-        <table class="data-table">
-            <thead>
-                <tr>
-                    <th>Name</th>
-                    <th class="text-center">Dist</th>
-                    <th class="text-center">Party</th>
-                    <th>Served</th>
-                    <th class="text-right">Total Votes</th>
-                    <th class="text-right">Dissents</th>
-                    <th class="text-right">Rate</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for c in historical %}
-                <tr class="clickable-row" onclick="window.location='/councilor/{{ c.id }}'">
-                    <td><a href="/councilor/{{ c.id }}">{{ c.name }}</a></td>
-                    <td class="text-center text-slate-500">{{ c.district }}</td>
-                    <td class="text-center"><span class="badge badge-{{ c.party|lower }}">{{ c.party }}</span></td>
-                    <td class="font-mono text-sm text-slate-500">{{ c.start_date[:4] }}&ndash;{{ c.end_date[:4] if c.end_date else '' }}</td>
-                    <td class="text-right font-mono text-sm text-slate-500">{{ "{:,}".format(c.total_votes) }}</td>
-                    <td class="text-right font-mono text-sm {% if c.no_votes > 50 %}font-bold text-red-600{% else %}text-slate-500{% endif %}">{{ c.no_votes }}</td>
-                    <td class="text-right font-mono text-sm text-slate-500">{% if c.total_votes > 0 %}{{ "%.1f"|format(100 * c.no_votes / c.total_votes) }}%{% endif %}</td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
+  {# ---- Agreement matrix ---- #}
+  <section id="agreement">
+    <div class="section-title"><h2>Who votes with whom</h2><a href="/contested">This term's split votes &rarr;</a></div>
+    <p class="muted" style="margin:10px 0 16px;max-width:80ch">Share of split votes this term on which each pair of councilors voted the same way. A split vote is any vote with at least one no or abstention; there have been <b class="num" style="color:var(--ink)">{{ "{:,}".format(n_split) }}</b> since {{ term_start|short_date }}. Unanimous votes are left out because every pair agrees on them.</p>
+    {% set lo = grid_min - 2 %}
+    <div class="matrix-wrap">
+      <table class="matrix">
+        <thead>
+          <tr><th class="rowh"></th>{% for b in council %}<th scope="col" title="{{ b.name }}">{{ b.name.split(' ', 1)[-1] }}</th>{% endfor %}</tr>
+        </thead>
+        <tbody>
+        {% for a in council %}
+          <tr>
+            <th scope="row" class="rowh"><a href="/councilor/{{ a.id }}"><span class="hide-sm">{{ a.name }}</span><span class="show-sm">{{ a.name.split(' ', 1)[-1] }}</span></a></th>
+            {% for b in council %}
+              {% set v = grid[(a.id, b.id)] %}
+              {% if a.id == b.id %}<td class="self">&middot;</td>
+              {% elif v is none %}<td class="faint">n/a</td>
+              {% else %}
+                {% set mix = (4 + 62 * ((v - lo) / (100 - lo)))|round(0) %}
+                <td style="background:color-mix(in srgb, var(--ink) {{ mix }}%, #fff);color:{{ '#fff' if mix >= 52 else 'var(--ink)' }}" title="{{ a.name }} and {{ b.name }} voted the same way on {{ v|round(1) }}% of split votes">{{ v|round(0)|int }}%</td>
+              {% endif %}
+            {% endfor %}
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
     </div>
-</div>
+    <p class="tiny muted" style="margin:10px 0 0">Darker cells mean more agreement. Each pair is compared on the split votes where both were recorded.</p>
+  </section>
 
+  {# ---- Former councilors ---- #}
+  <section>
+    <div class="section-title"><h2>Former councilors since 2012</h2></div>
+    <div class="tbl-wrap">
+      <table class="tbl">
+        <thead><tr><th>Councilor</th><th class="hide-sm">District</th><th>Served</th><th class="num">Votes</th><th class="num">No</th><th class="num hide-sm">Abstain</th><th class="num hide-sm">Only no</th></tr></thead>
+        <tbody>
+        {% for p in former %}
+          <tr>
+            <td class="nowrap">{{ ui.party(p.party) }} <a href="/councilor/{{ p.id }}" style="margin-left:6px">{{ p.name }}</a></td>
+            <td class="hide-sm">{{ p.districts|join(', ') }}</td>
+            <td class="small">{% for s in p.spans %}{{ s[0] }}&ndash;{{ s[1] or 'now' }}{{ ', ' if not loop.last }}{% endfor %}</td>
+            <td class="num">{{ "{:,}".format(p.total) }}</td>
+            <td class="num red">{{ "{:,}".format(p.no) }}</td>
+            <td class="num hide-sm">{{ "{:,}".format(p.abstain) }}</td>
+            <td class="num hide-sm">{{ p.lone }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="tiny muted" style="margin:10px 0 0">Vote counts cover recorded roll calls from January 2012 on, so councilors who served earlier show only their votes from 2012.</p>
+  </section>
+
+</div>
 {% endblock %}

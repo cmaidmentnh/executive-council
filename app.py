@@ -121,6 +121,45 @@ def norm_dept_filter(value):
     return normalize_dept(value)
 
 
+_SMALL = {"of", "and", "for", "the", "to", "in", "on", "a", "an", "at", "by"}
+_KEEP = {"NH", "II", "III", "IV", "DHHS", "DOT", "DES", "DOC", "DAS", "UNH", "USNH", "CCSNH", "PUC", "DMV", "IT", "NHES", "OPLC"}
+
+
+@app.template_filter('dept')
+def dept_filter(value):
+    """'DEPARTMENT OF HEALTH AND HUMAN SERVICES' -> 'Department of Health and Human Services'."""
+    v = normalize_dept(value)
+    if not v:
+        return ""
+    words = []
+    for i, w in enumerate(v.split()):
+        core = w.strip(",.()")
+        if core.upper() in _KEEP:
+            words.append(w.upper())
+        elif i and core.lower() in _SMALL:
+            words.append(w.lower())
+        else:
+            words.append("-".join(p[:1].upper() + p[1:].lower() for p in w.split("-")))
+    return " ".join(words)
+
+
+_LEAD = re.compile(r"^(?:FAILED\s*-\s*|TABLED\s*-\s*)?(?:authoriz(?:e|ed)|request(?:ed)? permission|approve[ds]?)\s+(?:,?\s*pursuant to [^,]+,\s*)?(?:the\s+[A-Z][\w ,&'()./-]*?\s+to\s+|to\s+)?", re.I)
+
+
+@app.template_filter('item_title')
+def item_title_filter(value, length=110):
+    """A short headline from an agenda description: drop the 'Authorize the X to' boilerplate."""
+    if not value:
+        return ""
+    t = re.sub(r"^\(?\d+[.)]\s+", "", value.strip())
+    t = _LEAD.sub("", t, count=1).strip()
+    t = t[:1].upper() + t[1:]
+    if len(t) > length:
+        cut = t.rfind(" ", 0, length)
+        t = t[:cut if cut > 40 else length].rstrip(" ,;") + "\u2026"
+    return t
+
+
 @app.template_filter('currency')
 def currency_filter(value):
     if value is None:
@@ -190,6 +229,7 @@ Searchable database of New Hampshire Executive Council meetings, contracts, vote
 - /nominations - Personnel appointments and confirmations
 - /contested - Non-unanimous votes and contested items
 - /search - Full-text search across all meetings and agenda items
+- /data - RSS feed builder and JSON API (/api/items) with filters for vendor, department, amount, dates
 
 ## Data
 - 14+ years of meeting data (2012-2026)
@@ -209,7 +249,7 @@ def sitemap_xml():
     base = "https://executivecouncilnh.com"
     urls = []
     for path in ('/', '/meetings', '/items', '/councilors', '/vendors',
-                 '/departments', '/nominations', '/contested', '/search'):
+                 '/departments', '/nominations', '/contested', '/search', '/data'):
         urls.append((f"{base}{path}", None, '1.0' if path == '/' else '0.7'))
     try:
         db = get_db()
@@ -235,127 +275,276 @@ def sitemap_xml():
 
 # ─── ROUTES ───
 
+
+# ─── Shared helpers for the redesigned pages ───
+
+CURRENT_TERM_START = "2025-01-08"
+
+
+def vote_map(db, action_ids):
+    """{action_id: [{'name','last','district','vote'}...]} ordered by district, for vote squares."""
+    action_ids = [a for a in action_ids if a]
+    if not action_ids:
+        return {}
+    out = {}
+    q = ",".join("?" * len(action_ids))
+    for r in db.execute(f"""SELECT action_id, councilor_name, district, vote FROM councilor_vote_records
+                            WHERE action_id IN ({q}) ORDER BY action_id, district""", action_ids):
+        out.setdefault(r["action_id"], []).append({
+            "name": r["councilor_name"], "last": r["councilor_name"].split(" ", 1)[-1],
+            "district": r["district"], "vote": r["vote"]})
+    return out
+
+
+def action_for_item(db, item):
+    """The recorded council vote for an agenda item. Handles zero-padded item numbers ("06" vs "6"),
+    block votes on lettered sub-items, and duplicate numbers (picks by description similarity)."""
+    action, _block = _best_action(item, _meeting_vote_actions(db, item["meeting_id"]))
+    return action
+
+
+def term_tallies(db, since=CURRENT_TERM_START):
+    """Per sitting councilor: yes/no/abstain counts and lone dissents since `since`."""
+    rows = db.execute("""
+        SELECT c.id, c.name, c.district, c.party,
+               SUM(cvr.vote='yes') yes, SUM(cvr.vote='no') no, SUM(cvr.vote='abstain') abstain,
+               COUNT(cvr.id) total
+        FROM councilors c LEFT JOIN councilor_vote_records cvr
+             ON cvr.councilor_id = c.id AND cvr.meeting_date >= ?
+        WHERE c.end_date IS NULL GROUP BY c.id ORDER BY c.district""", (since,)).fetchall()
+    lone = dict(db.execute("""
+        SELECT cvr.councilor_id, COUNT(*) FROM councilor_vote_records cvr
+        WHERE cvr.meeting_date >= ? AND cvr.vote = 'no' AND cvr.action_id IN (
+            SELECT action_id FROM councilor_vote_records WHERE meeting_date >= ?
+            GROUP BY action_id HAVING SUM(vote='no') = 1)
+        GROUP BY cvr.councilor_id""", (since, since)).fetchall())
+    result = []
+    for r in rows:
+        d = dict(r)
+        d["lone"] = lone.get(r["id"], 0)
+        d["no_pct"] = (100.0 * (d["no"] or 0) / d["total"]) if d["total"] else 0
+        result.append(d)
+    return result
+
+
+def agreement_matrix(db, since=CURRENT_TERM_START):
+    """Share of split votes on which each pair of sitting councilors voted the same way."""
+    council = db.execute("SELECT id, name FROM councilors WHERE end_date IS NULL ORDER BY district").fetchall()
+    ids = [c["id"] for c in council]
+    votes = {}
+    for r in db.execute("""
+        SELECT action_id, councilor_id, vote FROM councilor_vote_records
+        WHERE meeting_date >= ? AND action_id IN (
+            SELECT action_id FROM councilor_vote_records WHERE meeting_date >= ?
+            GROUP BY action_id HAVING SUM(vote<>'yes') > 0)""", (since, since)):
+        votes.setdefault(r["action_id"], {})[r["councilor_id"]] = r["vote"]
+    n_split = len(votes)
+    grid = {}
+    for a in ids:
+        for b in ids:
+            both = [v for v in votes.values() if a in v and b in v]
+            same = sum(1 for v in both if v[a] == v[b])
+            grid[(a, b)] = (100.0 * same / len(both)) if both else None
+    return council, grid, n_split
+
 @app.route('/')
 def index():
     db = get_db()
-    stats = {}
-    stats['meetings'] = db.execute("SELECT COUNT(*) FROM meetings").fetchone()[0]
-    stats['agenda_items'] = db.execute("SELECT COUNT(*) FROM agenda_items").fetchone()[0]
-    stats['vote_records'] = db.execute("SELECT COUNT(*) FROM councilor_vote_records").fetchone()[0]
-    stats['pdfs'] = db.execute("SELECT COUNT(*) FROM item_downloads").fetchone()[0]
-    stats['total_spending'] = db.execute("SELECT SUM(amount) FROM agenda_items WHERE amount > 0").fetchone()[0]
-    stats['vendors'] = db.execute("SELECT COUNT(DISTINCT vendor) FROM agenda_items WHERE vendor IS NOT NULL").fetchone()[0]
-    stats['contested'] = db.execute("SELECT COUNT(*) FROM council_actions WHERE dissenting_votes IS NOT NULL AND dissenting_votes <> ''").fetchone()[0]
+    stats = {
+        'meetings': db.execute("SELECT COUNT(*) FROM meetings").fetchone()[0],
+        'agenda_items': db.execute("SELECT COUNT(*) FROM agenda_items").fetchone()[0],
+        'vote_records': db.execute("SELECT COUNT(*) FROM councilor_vote_records").fetchone()[0],
+        'pdfs': db.execute("SELECT COUNT(*) FROM item_downloads").fetchone()[0],
+        'first_year': db.execute("SELECT MIN(SUBSTR(meeting_date,1,4)) FROM meetings").fetchone()[0],
+    }
 
-    # Latest meeting with full details
     latest = db.execute("""
         SELECT m.id, m.meeting_date,
-               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id) as item_count,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote') as votes,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id
-                AND dissenting_votes IS NOT NULL AND dissenting_votes <> '') as contested,
-               (SELECT SUM(ai.amount) FROM agenda_items ai WHERE ai.meeting_id = m.id AND ai.amount > 0) as total_value,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'confirmation') as confirmations,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'nomination') as nominations
-        FROM meetings m ORDER BY m.meeting_date DESC LIMIT 1
-    """).fetchone()
+               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id) item_count,
+               (SELECT SUM(amount) FROM agenda_items WHERE meeting_id = m.id AND amount > 0) total_value,
+               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id AND is_late_item = 1) late,
+               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id AND LOWER(description) LIKE '%sole source%') sole,
+               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote') votes
+        FROM meetings m ORDER BY m.meeting_date DESC LIMIT 1""").fetchone()
 
-    # Recent meetings
+    late_ok = _flag_trust(db, latest['id'])[0] if latest else True
+    latest_items = db.execute("""
+        SELECT id, item_number, sub_item, department, vendor, description, amount, item_type,
+               is_late_item, is_tabled
+        FROM agenda_items WHERE meeting_id = ? AND amount > 0
+        ORDER BY amount DESC LIMIT 7""", (latest['id'],)).fetchall() if latest else []
+
+    tallies = term_tallies(db)
+
+    split = db.execute("""
+        SELECT ca.id action_id, ca.description, ca.outcome, ca.item_number, ca.meeting_id, m.meeting_date,
+               (SELECT a2.id FROM agenda_items a2 WHERE a2.meeting_id = ca.meeting_id
+                  AND a2.item_number = ca.item_number AND COALESCE(a2.sub_item,'') = COALESCE(ca.sub_item,'')) item_id,
+               (SELECT a2.amount FROM agenda_items a2 WHERE a2.meeting_id = ca.meeting_id
+                  AND a2.item_number = ca.item_number AND COALESCE(a2.sub_item,'') = COALESCE(ca.sub_item,'')) amount,
+               (SELECT a2.vendor FROM agenda_items a2 WHERE a2.meeting_id = ca.meeting_id
+                  AND a2.item_number = ca.item_number AND COALESCE(a2.sub_item,'') = COALESCE(ca.sub_item,'')) vendor
+        FROM council_actions ca JOIN meetings m ON m.id = ca.meeting_id
+        WHERE ca.action_type = 'vote' AND ca.dissenting_votes IS NOT NULL AND ca.dissenting_votes <> ''
+        ORDER BY m.meeting_date DESC, CAST(ca.item_number AS INTEGER) LIMIT 6""").fetchall()
+    split_votes = vote_map(db, [r['action_id'] for r in split])
+
     recent = db.execute("""
         SELECT m.id, m.meeting_date,
-               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id) as item_count,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote') as votes,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id
-                AND dissenting_votes IS NOT NULL AND dissenting_votes <> '') as contested
-        FROM meetings m ORDER BY m.meeting_date DESC LIMIT 8 OFFSET 1
-    """).fetchall()
+               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id) item_count,
+               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote') votes,
+               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote'
+                  AND dissenting_votes IS NOT NULL AND dissenting_votes <> '') contested
+        FROM meetings m ORDER BY m.meeting_date DESC LIMIT 6 OFFSET 1""").fetchall()
 
-    # Recent contested votes
-    recent_contested = db.execute("""
-        SELECT ca.description, ca.dissenting_votes, ca.outcome, ca.item_number,
-               m.meeting_date, m.id as meeting_id,
-               (SELECT MIN(a2.id) FROM agenda_items a2
-                WHERE a2.meeting_id = ca.meeting_id AND a2.item_number = ca.item_number) as item_id
-        FROM council_actions ca
-        JOIN meetings m ON m.id = ca.meeting_id
-        WHERE ca.dissenting_votes IS NOT NULL AND ca.dissenting_votes <> ''
-        ORDER BY m.meeting_date DESC, ca.item_number
-        LIMIT 5
-    """).fetchall()
-
-    # Current councilors
-    councilors = db.execute("""
-        SELECT c.*,
-               (SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id AND vote = 'no') as no_votes,
-               (SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id) as total_votes
-        FROM councilors c WHERE c.end_date IS NULL ORDER BY c.district
-    """).fetchall()
-
-    # Yearly spending for chart
-    yearly_spending = db.execute("""
-        SELECT SUBSTR(m.meeting_date, 1, 4) as year,
-               SUM(ai.amount) as spending,
-               COUNT(*) as items
-        FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        WHERE ai.amount > 0
-        GROUP BY SUBSTR(m.meeting_date, 1, 4)
-        ORDER BY year
-    """).fetchall()
-
-    # Top 5 vendors by total spending
-    vnorm = VENDOR_NORM_SQL.format(col='ai.vendor')
-    top_vendors = db.execute(f"""
-        SELECT {vnorm} as vendor, SUM(ai.amount) as total, COUNT(*) as items
-        FROM agenda_items ai
-        WHERE ai.vendor IS NOT NULL AND ai.amount > 0
-        GROUP BY {vnorm}
-        ORDER BY total DESC
-        LIMIT 5
-    """).fetchall()
+    yearly = db.execute("""
+        SELECT SUBSTR(m.meeting_date,1,4) year, COUNT(*) items, SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) spending
+        FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        GROUP BY 1 ORDER BY 1""").fetchall()
+    ymax = max((y['spending'] or 0) for y in yearly) if yearly else 1
 
     db.close()
-    return render_template('index.html', stats=stats, latest=latest, recent=recent,
-                           recent_contested=recent_contested, councilors=councilors,
-                           top_vendors=top_vendors, yearly_spending=yearly_spending)
+    return render_template('index.html', stats=stats, latest=latest, latest_items=latest_items,
+                           tallies=tallies, split=split, split_votes=split_votes, recent=recent,
+                           yearly=yearly, ymax=ymax, late_ok=late_ok)
+
+
+# ─── Meeting / item pages: matching votes to agenda items ───
+# council_actions.item_number is sometimes zero-padded ("06"), consent-calendar sub-items
+# (1A, 1B) are voted as one block under item 1, and items taken off the table at a later
+# meeting are recorded under their ORIGINAL item number at the later meeting. So we match
+# on the unpadded number and, when there is more than one candidate, on description wording.
+
+_MATCH_STOP = set("""authorize authorized authorizes department enter into with amount effective upon
+governor council approval through funds federal general other contract agreement amend amendment
+existing from that this their which shall have hampshire state services division bureau office""".split())
+
+
+def _match_words(text):
+    return set(re.findall(r"[a-z]{4,}", (text or "").lower())) - _MATCH_STOP
+
+
+def _match_sim(a, b):
+    """Word-overlap score 0..1 between two descriptions; None when either side is empty."""
+    wa, wb = _match_words(a), _match_words(b)
+    if not wa or not wb:
+        return None
+    return len(wa & wb) / min(len(wa), len(wb))
+
+
+def _num(n):
+    return (n or "").lstrip("0") or (n or "")
+
+
+def _outcome(action):
+    """Effective outcome: 'denied' rows whose text starts 'TABLED' are tablings."""
+    if not action:
+        return None
+    o = action["outcome"]
+    if o == "denied" and (action["description"] or "").lstrip().upper().startswith("TABLED"):
+        return "tabled"
+    return o
+
+
+def _best_action(item, actions):
+    """Pick the vote action for one agenda item from a meeting's vote actions.
+    Returns (action, is_block_vote) or (None, False)."""
+    num, sub = _num(item["item_number"]), item["sub_item"] or ""
+    exact = [a for a in actions if _num(a["item_number"]) == num and (a["sub_item"] or "") == sub]
+    if exact:
+        scored = [(_match_sim(item["description"], a["description"]), a) for a in exact]
+        if len(scored) == 1:
+            s, a = scored[0]
+            return (a, False) if (s is None or s >= 0.3) else (None, False)
+        scored.sort(key=lambda t: -1 if t[0] is None else t[0], reverse=True)
+        s, a = scored[0]
+        return (a, False) if (s is None or s >= 0.3) else (None, False)
+    if sub:
+        block = [a for a in actions if _num(a["item_number"]) == num and not (a["sub_item"] or "")]
+        if block:
+            return block[0], True
+    return None, False
+
+
+def _meeting_vote_actions(db, meeting_id):
+    return db.execute("""SELECT * FROM council_actions WHERE meeting_id = ? AND action_type = 'vote'
+                         ORDER BY id""", (meeting_id,)).fetchall()
+
+
+def _agenda_order_sql(alias="ai"):
+    return (f"CAST(CASE WHEN {alias}.item_number GLOB '[0-9]*' THEN {alias}.item_number ELSE '9999' END AS INTEGER), "
+            f"{alias}.item_number, COALESCE({alias}.sub_item, '')")
+
+
+# The scraper's late-item and consent-calendar flags are "sticky" on some agendas: once set,
+# every later item on that agenda gets it (e.g. items 42-100 all "late"; whole 2012-14 agendas
+# "consent"). Real late items are a handful and the consent calendar is a minority of items,
+# so when a meeting has more than these shares flagged we treat the flag as unknown.
+LATE_FLAG_MAX_SHARE = 0.3
+CONSENT_FLAG_MAX_SHARE = 0.5
+
+
+def _flag_trust(db, meeting_id):
+    """(late_ok, consent_ok) for one meeting's agenda flags."""
+    r = db.execute("""SELECT COUNT(*) n, SUM(is_late_item = 1) late, SUM(is_consent_calendar = 1) consent
+                      FROM agenda_items WHERE meeting_id = ?""", (meeting_id,)).fetchone()
+    n = r['n'] or 0
+    if not n:
+        return True, True
+    return (r['late'] or 0) <= LATE_FLAG_MAX_SHARE * n, (r['consent'] or 0) <= CONSENT_FLAG_MAX_SHARE * n
 
 
 @app.route('/meetings')
 def meetings():
     db = get_db()
-    year = request.args.get('year', '')
-    page = int(request.args.get('page', 1))
-    per_page = 50
+    years = [r[0] for r in db.execute(
+        "SELECT DISTINCT SUBSTR(meeting_date, 1, 4) FROM meetings ORDER BY 1 DESC")]
+    year = request.args.get('year', '').strip()
+    if year not in years:
+        year = ''
 
-    query = """
+    rows = db.execute(f"""
         SELECT m.id, m.meeting_date, m.title,
-               (SELECT COUNT(*) FROM agenda_items WHERE meeting_id = m.id) as item_count,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id AND action_type = 'vote') as votes,
-               (SELECT COUNT(*) FROM council_actions WHERE meeting_id = m.id
-                AND dissenting_votes IS NOT NULL AND dissenting_votes <> '') as contested,
-               (SELECT COUNT(*) FROM item_downloads WHERE meeting_id = m.id) as pdfs,
-               (SELECT SUM(ai.amount) FROM agenda_items ai WHERE ai.meeting_id = m.id AND ai.amount > 0) as total_value
+               COALESCE(ai.n, 0) item_count, ai.total_value,
+               CASE WHEN ai.late <= {LATE_FLAG_MAX_SHARE} * ai.n THEN ai.late END late,
+               COALESCE(ai.sole, 0) sole, COALESCE(ca.votes, 0) votes, COALESCE(ca.split, 0) contested,
+               COALESCE(md.has_minutes, 0) has_minutes
         FROM meetings m
-    """
-    params = []
-    if year:
-        query += " WHERE SUBSTR(m.meeting_date, 1, 4) = ?"
-        params.append(year)
-    query += " ORDER BY m.meeting_date DESC LIMIT ? OFFSET ?"
-    params.extend([per_page, (page - 1) * per_page])
-
-    meetings_list = db.execute(query, params).fetchall()
-
-    total = db.execute(
-        "SELECT COUNT(*) FROM meetings" + (" WHERE SUBSTR(meeting_date, 1, 4) = ?" if year else ""),
-        [year] if year else []
-    ).fetchone()[0]
-
-    years = db.execute("SELECT DISTINCT SUBSTR(meeting_date, 1, 4) as y FROM meetings ORDER BY y DESC").fetchall()
+        LEFT JOIN (SELECT meeting_id, COUNT(*) n, SUM(CASE WHEN amount > 0 THEN amount END) total_value,
+                          SUM(is_late_item = 1) late, SUM(LOWER(description) LIKE '%sole source%') sole
+                   FROM agenda_items GROUP BY meeting_id) ai ON ai.meeting_id = m.id
+        LEFT JOIN (SELECT meeting_id, COUNT(*) votes,
+                          SUM(COALESCE(dissenting_votes, '') <> '') split
+                   FROM council_actions WHERE action_type = 'vote' GROUP BY meeting_id) ca ON ca.meeting_id = m.id
+        LEFT JOIN (SELECT meeting_id, 1 has_minutes FROM meeting_downloads
+                   WHERE doc_type = 'minutes' GROUP BY meeting_id) md ON md.meeting_id = m.id
+        {"WHERE SUBSTR(m.meeting_date, 1, 4) = ?" if year else ""}
+        ORDER BY m.meeting_date DESC""", [year] if year else []).fetchall()
     db.close()
 
-    return render_template('meetings.html', meetings=meetings_list, years=years,
-                           current_year=year, page=page, total=total, per_page=per_page)
+    # Minutes (and so votes) post a few weeks after a meeting. Older meetings with no
+    # votes are gaps in the record, not pending.
+    pending_cutoff = (datetime.now() - timedelta(days=90)).strftime('%Y-%m-%d')
+    groups = []
+    for r in rows:
+        y = r['meeting_date'][:4]
+        if not groups or groups[-1]['year'] != y:
+            groups.append({'year': y, 'meetings': [], 'items': 0, 'value': 0, 'split': 0})
+        g = groups[-1]
+        g['meetings'].append(r)
+        g['items'] += r['item_count']
+        g['value'] += r['total_value'] or 0
+        g['split'] += r['contested']
+
+    totals = {
+        'meetings': len(rows),
+        'items': sum(g['items'] for g in groups),
+        'value': sum(g['value'] for g in groups),
+        'split': sum(g['split'] for g in groups),
+        'pending': sum(1 for r in rows if not r['votes'] and r['meeting_date'] >= pending_cutoff),
+    }
+    return render_template('meetings.html', groups=groups, years=years, current_year=year,
+                           totals=totals, pending_cutoff=pending_cutoff)
 
 
 @app.route('/meeting/<int:meeting_id>')
@@ -365,165 +554,351 @@ def meeting_detail(meeting_id):
     if not meeting:
         abort(404)
 
-    items = db.execute("""
-        SELECT ai.*,
-               ca.outcome, ca.dissenting_votes, ca.motion_by,
-               (SELECT id2.filename FROM item_downloads id2
-                WHERE id2.meeting_id = ai.meeting_id AND id2.item_number = ai.item_number
-                  AND (id2.sub_item IS NULL OR id2.sub_item = '' OR id2.sub_item = ai.sub_item)
-                LIMIT 1) as pdf_filename
-        FROM agenda_items ai
-        LEFT JOIN council_actions ca ON ca.id = (
-            SELECT ca2.id FROM council_actions ca2
-            WHERE ca2.meeting_id = ai.meeting_id AND ca2.item_number = ai.item_number
-              AND ca2.action_type = 'vote'
-              AND (ca2.sub_item IS NULL OR ca2.sub_item = '' OR ca2.sub_item = ai.sub_item)
-            ORDER BY ca2.dissenting_votes IS NOT NULL DESC, ca2.id
-            LIMIT 1
-        )
-        WHERE ai.meeting_id = ?
-        ORDER BY CAST(CASE WHEN ai.item_number GLOB '[0-9]*' THEN ai.item_number ELSE '9999' END AS INTEGER),
-                 ai.item_number, ai.sub_item
-    """, (meeting_id,)).fetchall()
+    items = [dict(r) for r in db.execute(
+        f"SELECT ai.* FROM agenda_items ai WHERE ai.meeting_id = ? ORDER BY {_agenda_order_sql()}",
+        (meeting_id,))]
+    actions = _meeting_vote_actions(db, meeting_id)
+    late_ok, consent_ok = _flag_trust(db, meeting_id)
+    for it in items:
+        if not late_ok:
+            it['is_late_item'] = 0
+        if not consent_ok:
+            it['is_consent_calendar'] = 0
 
-    # Non-vote actions
+    # Item documents, keyed by (unpadded number, sub-item)
+    item_docs = {}
+    for d in db.execute("SELECT item_number, sub_item, filename FROM item_downloads WHERE meeting_id = ?",
+                        (meeting_id,)):
+        item_docs.setdefault((_num(d['item_number']), d['sub_item'] or ''), d['filename'])
+
+    used = set()
+    for it in items:
+        a, block = _best_action(it, actions)
+        it['action_id'] = a['id'] if a else None
+        it['outcome'] = _outcome(a)
+        it['block_vote'] = block
+        it['split'] = bool(a and (a['dissenting_votes'] or '').strip())
+        it['pdf'] = (item_docs.get((_num(it['item_number']), it['sub_item'] or ''))
+                     or item_docs.get((_num(it['item_number']), '')))
+        if a:
+            used.add(a['id'])
+
+    # Votes recorded at this meeting that are not on this agenda: almost always items taken
+    # off the table from an earlier meeting. Find the original agenda item when we can.
+    carried = []
+    for a in actions:
+        if a['id'] in used or not (a['description'] or '').strip():
+            continue
+        orig = None
+        if a['item_number']:
+            best = 0.5
+            for c in db.execute("""SELECT ai.id, ai.description, ai.vendor, ai.amount, ai.item_number, ai.sub_item,
+                                          m.meeting_date
+                                   FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+                                   WHERE LTRIM(ai.item_number, '0') = ? AND m.meeting_date < ?
+                                     AND m.meeting_date >= DATE(?, '-730 days')
+                                   ORDER BY m.meeting_date DESC""",
+                                (_num(a['item_number']), meeting['meeting_date'], meeting['meeting_date'])):
+                s = _match_sim(a['description'], c['description']) or 0
+                if s > best:
+                    best, orig = s, c
+        carried.append({'action': a, 'outcome': _outcome(a), 'orig': orig,
+                        'split': bool((a['dissenting_votes'] or '').strip())})
+
+    votes = vote_map(db, [it['action_id'] for it in items] + [c['action']['id'] for c in carried])
+
+    # Group in agenda order: consent calendar, then the regular agenda; within each,
+    # a new heading whenever the department changes.
+    def _sections(rows):
+        out = []
+        for it in rows:
+            d = dept_filter(it['department']) or 'Other'
+            if not out or out[-1]['dept'] != d:
+                out.append({'dept': d, 'items': []})
+            out[-1]['items'].append(it)
+        return out
+    consent = _sections([i for i in items if i['is_consent_calendar']])
+    regular = _sections([i for i in items if not i['is_consent_calendar']])
+
+    summary = {
+        'items': len(items),
+        'value': sum(i['amount'] for i in items if i['amount'] and i['amount'] > 0),
+        'late': sum(1 for i in items if i['is_late_item']),
+        'sole': sum(1 for i in items if 'sole source' in (i['description'] or '').lower()),
+        'consent': sum(1 for i in items if i['is_consent_calendar']),
+        'votes': len(actions),
+        'split': sum(1 for a in actions if (a['dissenting_votes'] or '').strip()),
+        'tabled': sum(1 for a in actions if _outcome(a) == 'tabled'),
+        'failed': sum(1 for a in actions if _outcome(a) == 'denied'),
+    }
+
+    # Appointments and resignations recorded in the minutes
     other_actions = db.execute("""
-        SELECT * FROM council_actions
-        WHERE meeting_id = ? AND action_type != 'vote' AND action_type != 'minutes_approval'
-        ORDER BY action_type, item_number
+        SELECT action_type, person_name, person_city, position_title, department, outcome
+        FROM council_actions
+        WHERE meeting_id = ? AND action_type IN ('nomination', 'confirmation', 'resignation')
+        ORDER BY CASE action_type WHEN 'confirmation' THEN 1 WHEN 'nomination' THEN 2 ELSE 3 END, id
     """, (meeting_id,)).fetchall()
 
-    # Meeting docs
-    docs = db.execute("SELECT * FROM meeting_downloads WHERE meeting_id = ?", (meeting_id,)).fetchall()
+    docs = {d['doc_type']: d for d in db.execute(
+        "SELECT * FROM meeting_downloads WHERE meeting_id = ?", (meeting_id,))}
 
-    # Meeting summary stats
-    summary = db.execute("""
-        SELECT SUM(ai.amount) as total_value,
-               COUNT(CASE WHEN ai.item_type = 'contract' THEN 1 END) as contracts,
-               COUNT(CASE WHEN ai.item_type = 'grant' THEN 1 END) as grants,
-               COUNT(CASE WHEN ai.is_consent_calendar = 1 THEN 1 END) as consent_items
-        FROM agenda_items ai WHERE ai.meeting_id = ?
-    """, (meeting_id,)).fetchone()
-
-    # Orphan PDFs — downloads with no matching agenda_item
-    orphan_pdfs = db.execute("""
-        SELECT id2.item_number, id2.sub_item, id2.filename
-        FROM item_downloads id2
-        WHERE id2.meeting_id = ?
-          AND NOT EXISTS (
-              SELECT 1 FROM agenda_items ai
-              WHERE ai.meeting_id = id2.meeting_id AND ai.item_number = id2.item_number
-          )
-        ORDER BY CAST(CASE WHEN id2.item_number GLOB '[0-9]*' THEN id2.item_number ELSE '9999' END AS INTEGER),
-                 id2.item_number, id2.sub_item
-    """, (meeting_id,)).fetchall()
-
-    # Prev/next meetings
     prev_meeting = db.execute(
         "SELECT id, meeting_date FROM meetings WHERE meeting_date < ? ORDER BY meeting_date DESC LIMIT 1",
         (meeting['meeting_date'],)).fetchone()
     next_meeting = db.execute(
         "SELECT id, meeting_date FROM meetings WHERE meeting_date > ? ORDER BY meeting_date ASC LIMIT 1",
         (meeting['meeting_date'],)).fetchone()
-
     db.close()
-    return render_template('meeting_detail.html', meeting=meeting, items=items,
-                           other_actions=other_actions, docs=docs, r2_base=R2_BASE,
-                           summary=summary, prev_meeting=prev_meeting, next_meeting=next_meeting,
-                           orphan_pdfs=orphan_pdfs)
+
+    pending = not actions and meeting['meeting_date'] >= (datetime.now() - timedelta(days=90)).strftime('%Y-%m-%d')
+    sos_url = ("https://www.sos.nh.gov" + meeting['url']) if (meeting['url'] or '').startswith('/') else meeting['url']
+    return render_template('meeting_detail.html', meeting=meeting, consent=consent, regular=regular,
+                           carried=carried, votes=votes, summary=summary, other_actions=other_actions,
+                           docs=docs, r2_base=R2_BASE, sos_url=sos_url, pending=pending,
+                           prev_meeting=prev_meeting, next_meeting=next_meeting)
 
 
 @app.route('/item/<int:item_id>')
 def item_detail(item_id):
     db = get_db()
     item = db.execute("""
-        SELECT ai.*, m.meeting_date, m.id as mid,
-               ca.outcome, ca.dissenting_votes, ca.motion_by, ca.seconded_by, ca.abstaining,
-               ca.id as action_id
-        FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        LEFT JOIN council_actions ca ON ca.id = (
-            SELECT ca2.id FROM council_actions ca2
-            WHERE ca2.meeting_id = ai.meeting_id AND ca2.item_number = ai.item_number
-              AND ca2.action_type = 'vote'
-              AND (ca2.sub_item IS NULL OR ca2.sub_item = '' OR ca2.sub_item = ai.sub_item)
-            ORDER BY ca2.dissenting_votes IS NOT NULL DESC, ca2.id
-            LIMIT 1
-        )
-        WHERE ai.id = ?
-    """, (item_id,)).fetchone()
+        SELECT ai.*, m.meeting_date, m.url AS meeting_url
+        FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        WHERE ai.id = ?""", (item_id,)).fetchone()
     if not item:
         abort(404)
+    item = dict(item)
+    late_ok, consent_ok = _flag_trust(db, item['meeting_id'])
+    if not late_ok:
+        item['is_late_item'] = 0
+    if not consent_ok:
+        item['is_consent_calendar'] = 0
+    mdate = item['meeting_date']
 
-    # Sub-items (other items sharing same item_number but different sub_item)
-    sub_items = db.execute("""
-        SELECT ai.*, ca.outcome, ca.dissenting_votes
-        FROM agenda_items ai
-        LEFT JOIN council_actions ca ON ca.id = (
-            SELECT ca2.id FROM council_actions ca2
-            WHERE ca2.meeting_id = ai.meeting_id AND ca2.item_number = ai.item_number
-              AND ca2.action_type = 'vote'
-              AND (ca2.sub_item IS NULL OR ca2.sub_item = '' OR ca2.sub_item = ai.sub_item)
-            ORDER BY ca2.dissenting_votes IS NOT NULL DESC, ca2.id
-            LIMIT 1
-        )
-        WHERE ai.meeting_id = ? AND ai.item_number = ? AND ai.id != ?
-        ORDER BY ai.sub_item
-    """, (item['meeting_id'], item['item_number'], item_id)).fetchall()
+    def ballot(action_id):
+        return db.execute("""
+            SELECT cvr.councilor_id, cvr.councilor_name, cvr.vote, cvr.district, c.party
+            FROM councilor_vote_records cvr LEFT JOIN councilors c ON c.id = cvr.councilor_id
+            WHERE cvr.action_id = ? ORDER BY cvr.district""", (action_id,)).fetchall()
 
-    # PDFs for this item
+    # Every vote on this item: the one at its own meeting, then any later meeting where it
+    # came back off the table (recorded there under its original item number).
+    rounds = []
+    action, block = _best_action(item, _meeting_vote_actions(db, item['meeting_id']))
+    if action:
+        rounds.append({'action': action, 'outcome': _outcome(action), 'block': block,
+                       'date': mdate, 'meeting_id': item['meeting_id'], 'ballot': ballot(action['id'])})
+    num = _num(item['item_number'])
+    for a in db.execute("""
+            SELECT ca.* FROM council_actions ca
+            WHERE ca.action_type = 'vote' AND LTRIM(ca.item_number, '0') = ?
+              AND ca.meeting_date > ? AND ca.meeting_date <= DATE(?, '+730 days')
+            ORDER BY ca.meeting_date, ca.id""", (num, mdate, mdate)).fetchall():
+        s = _match_sim(item['description'], a['description']) or 0
+        if s < 0.6:
+            continue
+        own = db.execute("""SELECT description FROM agenda_items WHERE meeting_id = ?
+                            AND LTRIM(item_number, '0') = ? AND COALESCE(sub_item, '') = COALESCE(?, '')""",
+                         (a['meeting_id'], num, a['sub_item'])).fetchall()
+        if any((_match_sim(o['description'], a['description']) or 0) >= s for o in own):
+            continue
+        rounds.append({'action': a, 'outcome': _outcome(a), 'block': False,
+                       'date': a['meeting_date'], 'meeting_id': a['meeting_id'], 'ballot': ballot(a['id'])})
+    final = rounds[-1] if rounds else None
+
+    # Source documents for this item (sub-item file, else the parent item's file)
     pdfs = db.execute("""
-        SELECT * FROM item_downloads
-        WHERE meeting_id = ? AND item_number = ?
-        ORDER BY sub_item
-    """, (item['meeting_id'], item['item_number'])).fetchall()
+        SELECT * FROM item_downloads WHERE meeting_id = ? AND LTRIM(item_number, '0') = ?
+          AND (COALESCE(sub_item, '') = COALESCE(?, '') OR COALESCE(sub_item, '') = '')
+        ORDER BY COALESCE(sub_item, '') = COALESCE(?, '') DESC, sub_item""",
+                      (item['meeting_id'], num, item['sub_item'], item['sub_item'])).fetchall()
 
-    # Individual councilor votes
-    votes = []
-    if item['action_id']:
-        votes = db.execute("""
-            SELECT cvr.councilor_name, cvr.vote, cvr.district, c.party
-            FROM councilor_vote_records cvr
-            LEFT JOIN councilors c ON c.id = cvr.councilor_id
-            WHERE cvr.action_id = ?
-            ORDER BY cvr.district
-        """, (item['action_id'],)).fetchall()
+    # Neighbours in agenda order
+    order = db.execute(f"""SELECT ai.id, ai.item_number, ai.sub_item, ai.vendor, ai.description
+                           FROM agenda_items ai WHERE ai.meeting_id = ? ORDER BY {_agenda_order_sql()}""",
+                       (item['meeting_id'],)).fetchall()
+    idx = next((i for i, r in enumerate(order) if r['id'] == item_id), 0)
+    prev_item = order[idx - 1] if idx > 0 else None
+    next_item = order[idx + 1] if idx + 1 < len(order) else None
+    siblings = [r for r in order if r['item_number'] == item['item_number'] and r['id'] != item_id] \
+        if item['sub_item'] else []
+
+    # History with this vendor (same normalization as the vendors pages)
+    vendor_norm = normalize_vendor(item['vendor']) if item['vendor'] else None
+    history, vendor_total = [], None
+    if vendor_norm:
+        vnorm = VENDOR_NORM_SQL.format(col='ai.vendor')
+        history = [dict(r) for r in db.execute(f"""
+            SELECT ai.id, ai.meeting_id, ai.item_number, ai.sub_item, ai.description, ai.amount,
+                   ai.item_type, ai.department, ai.is_late_item, ai.is_tabled, m.meeting_date
+            FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+            WHERE {vnorm} = ? ORDER BY m.meeting_date DESC, {_agenda_order_sql()} LIMIT 40""", (vendor_norm,))]
+        vendor_total = db.execute(f"""SELECT COUNT(*) n, SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) v
+                                      FROM agenda_items ai WHERE {vnorm} = ?""", (vendor_norm,)).fetchone()
+        mids = sorted({h['meeting_id'] for h in history})
+        acts = {}
+        if mids:
+            q = ",".join("?" * len(mids))
+            for a in db.execute(f"SELECT * FROM council_actions WHERE action_type = 'vote' AND meeting_id IN ({q})", mids):
+                acts.setdefault(a['meeting_id'], []).append(a)
+        for h in history:
+            a, _ = _best_action(h, acts.get(h['meeting_id'], []))
+            h['outcome'] = _outcome(a)
+            h['split'] = bool(a and (a['dissenting_votes'] or '').strip())
+            h['amendment'] = bool(re.search(r'\bamend', h['description'] or '', re.I))
+        if len(history) <= 1:
+            history = []
 
     db.close()
-    return render_template('item_detail.html', item=item, sub_items=sub_items,
-                           pdfs=pdfs, votes=votes, r2_base=R2_BASE)
+    sos_url = ("https://www.sos.nh.gov" + item['meeting_url']) if (item['meeting_url'] or '').startswith('/') else None
+    return render_template('item_detail.html', item=item, rounds=rounds, final=final, pdfs=pdfs,
+                           prev_item=prev_item, next_item=next_item, siblings=siblings,
+                           history=history, vendor_norm=vendor_norm, vendor_total=vendor_total,
+                           r2_base=R2_BASE, sos_url=sos_url,
+                           pending=not rounds and mdate >= (datetime.now() - timedelta(days=90)).strftime('%Y-%m-%d'),
+                           is_amendment=bool(re.search(r'\bamend', item['description'] or '', re.I)))
+
+
+# ─── Councilor, split-vote and appointment pages ───
+
+_pg_cache = {}
+
+
+def _cached(key, fn, ttl=900):
+    """Small in-process cache for slow, rarely-changing page data."""
+    import time
+    hit = _pg_cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    val = fn()
+    _pg_cache[key] = (time.time(), val)
+    return val
+
+
+def _int_arg(name, default=1):
+    try:
+        return max(1, int(request.args.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _last_name(name):
+    return (name or "").split(" ", 1)[-1]
+
+
+# A denied row whose description starts "TABLED -" is a tabling, not a defeat.
+# Same rule as _outcome(); LIKE is case-insensitive.
+OUTCOME_SQL = "(CASE WHEN ca.outcome = 'denied' AND LTRIM(ca.description) LIKE 'TABLED%' THEN 'tabled' ELSE ca.outcome END)"
+
+# The agenda item for a council action: exact sub-item match, else the first row for that item number,
+# else the item number without zero padding ("090" -> "90"). When two vote actions in a meeting share an
+# item number (a numbering error in the minutes), link neither, rather than risk the wrong item.
+ACTION_ITEM_SQL = """CASE WHEN EXISTS (SELECT 1 FROM council_actions cx WHERE cx.meeting_id = ca.meeting_id
+        AND cx.item_number = ca.item_number AND COALESCE(cx.sub_item,'') = COALESCE(ca.sub_item,'')
+        AND cx.action_type = ca.action_type AND cx.id <> ca.id) THEN NULL ELSE COALESCE(
+    (SELECT MIN(a2.id) FROM agenda_items a2 WHERE a2.meeting_id = ca.meeting_id
+        AND a2.item_number = ca.item_number AND COALESCE(a2.sub_item,'') = COALESCE(ca.sub_item,'')),
+    (SELECT MIN(a3.id) FROM agenda_items a3 WHERE a3.meeting_id = ca.meeting_id AND a3.item_number = ca.item_number),
+    (SELECT MIN(a4.id) FROM agenda_items a4 WHERE a4.meeting_id = ca.meeting_id
+        AND ltrim(a4.item_number, '0') = ltrim(ca.item_number, '0')
+        AND COALESCE(a4.sub_item,'') = COALESCE(ca.sub_item,''))) END"""
+
+# Misspellings of councilor last names seen in council_actions.motion_by / seconded_by
+_MOTION_FIXES = {'Papas': 'Pappas', 'Wiezorek': 'Wieczorek', 'Volinisky': 'Volinsky', 'Warming': 'Warmington'}
+
+
+def _term_spans(terms):
+    """Merge back-to-back terms into served spans: [('2011', '2013'), ('2015', None)]."""
+    spans = []
+    for t in sorted(terms, key=lambda t: t["start_date"] or ""):
+        s, e = t["start_date"], t["end_date"]
+        if spans and spans[-1][1] and s and (datetime.strptime(s, "%Y-%m-%d") -
+                                            datetime.strptime(spans[-1][1], "%Y-%m-%d")).days <= 30:
+            spans[-1][1] = e
+        else:
+            spans.append([s, e])
+    return [(s[:4] if s else "", e[:4] if e else None) for s, e in spans]
+
+
+def _council_people(db):
+    """Everyone who has sat on the council, grouped by name across terms, with career vote counts."""
+    def build():
+        counts = {r[0]: r[1:] for r in db.execute("""
+            SELECT councilor_id, SUM(vote='yes'), SUM(vote='no'), SUM(vote='abstain'), COUNT(*)
+            FROM councilor_vote_records GROUP BY councilor_id""")}
+        lone = dict(db.execute("""
+            SELECT councilor_id, COUNT(*) FROM councilor_vote_records WHERE vote = 'no' AND action_id IN (
+                SELECT action_id FROM councilor_vote_records WHERE vote = 'no'
+                GROUP BY action_id HAVING COUNT(*) = 1)
+            GROUP BY councilor_id""").fetchall())
+        people = {}
+        for t in db.execute("SELECT * FROM councilors ORDER BY start_date"):
+            p = people.setdefault(t["name"], {"name": t["name"], "terms": [], "ids": [],
+                                              "yes": 0, "no": 0, "abstain": 0, "total": 0, "lone": 0})
+            p["terms"].append(dict(t))
+            p["ids"].append(t["id"])
+            p["id"] = t["id"]                     # latest term's id
+            p["party"], p["district"] = t["party"], t["district"]
+            y, n, a, tot = counts.get(t["id"], (0, 0, 0, 0))
+            p["yes"] += y or 0; p["no"] += n or 0; p["abstain"] += a or 0; p["total"] += tot or 0
+            p["lone"] += lone.get(t["id"], 0)
+        for p in people.values():
+            p["current"] = any(t["end_date"] is None for t in p["terms"])
+            p["first"] = p["terms"][0]["start_date"]
+            p["last_end"] = max((t["end_date"] or "9999") for t in p["terms"])
+            p["spans"] = _term_spans(p["terms"])
+            p["districts"] = sorted({t["district"] for t in p["terms"] if t["district"]})
+        return people
+    return _cached("council_people", build)
 
 
 @app.route('/councilors')
 def councilors():
     db = get_db()
-    current = db.execute("""
-        SELECT c.*,
-               (SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id AND vote = 'yes') as yes_votes,
-               (SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id AND vote = 'no') as no_votes,
-               (SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id AND vote = 'abstain') as abstain_votes,
-               (SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id) as total_votes
-        FROM councilors c WHERE c.end_date IS NULL ORDER BY c.district
-    """).fetchall()
 
-    # Merge historical councilors by name (combine terms)
-    hist_raw = db.execute("""
-        SELECT c.name, c.party, MIN(c.district) as district,
-               MIN(c.id) as id,
-               MIN(c.start_date) as start_date, MAX(c.end_date) as end_date,
-               SUM((SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id AND vote = 'yes')) as yes_votes,
-               SUM((SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id AND vote = 'no')) as no_votes,
-               SUM((SELECT COUNT(*) FROM councilor_vote_records WHERE councilor_id = c.id)) as total_votes
-        FROM councilors c WHERE c.end_date IS NOT NULL
-        GROUP BY c.name
-        ORDER BY MAX(c.end_date) DESC
-    """).fetchall()
-    # Exclude anyone who is also a current councilor (they show in 'current' section)
-    current_names = {c['name'] for c in current}
-    historical = [h for h in hist_raw if h['name'] not in current_names]
+    def build():
+        people = _council_people(db)
+        tallies = term_tallies(db)
+        for c in tallies:
+            p = people.get(c["name"], {})
+            c["career"] = p
+            c["term_start"] = next((t["start_date"] for t in p.get("terms", []) if t["id"] == c["id"]), None)
+        former = sorted([p for p in people.values() if not p["current"] and p["last_end"] >= "2012-01-01"],
+                        key=lambda p: p["last_end"], reverse=True)
+        council, grid, n_split = agreement_matrix(db)
+        vals = [v for (a, b), v in grid.items() if a != b and v is not None]
+        last_vote = db.execute("SELECT MAX(meeting_date) FROM councilor_vote_records").fetchone()[0]
+        return dict(tallies=tallies, former=former, council=council, grid=grid, n_split=n_split,
+                    grid_min=min(vals) if vals else 0, last_vote=last_vote)
 
+    data = _cached("councilors_page", build)
     db.close()
-    return render_template('councilors.html', current=current, historical=historical)
+    return render_template('councilors.html', term_start=CURRENT_TERM_START, **data)
+
+
+def _councilor_no_votes(db, ids, year=None, limit=None, offset=0):
+    ph = ",".join("?" * len(ids))
+    where = f"cvr.councilor_id IN ({ph}) AND cvr.vote = 'no'"
+    params = list(ids)
+    if year:
+        where += " AND substr(cvr.meeting_date,1,4) = ?"
+        params.append(year)
+    sql = f"""
+        SELECT cvr.action_id, cvr.meeting_id, cvr.meeting_date, ca.item_number, ca.sub_item,
+               {OUTCOME_SQL} AS outcome, ca.description AS action_desc, ca.motion_by, ca.seconded_by,
+               ai.id AS item_id, ai.vendor, ai.amount, ai.department, ai.description AS item_desc,
+               (SELECT COUNT(*) FROM councilor_vote_records c2
+                 WHERE c2.action_id = cvr.action_id AND c2.vote = 'no') AS n_no
+        FROM councilor_vote_records cvr
+        JOIN council_actions ca ON ca.id = cvr.action_id
+        LEFT JOIN agenda_items ai ON ai.id = {ACTION_ITEM_SQL}
+        WHERE {where}
+        ORDER BY cvr.meeting_date DESC, CAST(ca.item_number AS INTEGER), ca.sub_item"""
+    if limit:
+        sql += " LIMIT ? OFFSET ?"
+        params += [limit, offset]
+    return db.execute(sql, params).fetchall()
 
 
 @app.route('/councilor/<int:councilor_id>')
@@ -531,167 +906,394 @@ def councilor_detail(councilor_id):
     db = get_db()
     councilor = db.execute("SELECT * FROM councilors WHERE id = ?", (councilor_id,)).fetchone()
     if not councilor:
+        db.close()
         abort(404)
+    person = _council_people(db)[councilor["name"]]
+    ids = person["ids"]
+    ph = ",".join("?" * len(ids))
+    last = _last_name(person["name"])
 
-    page = int(request.args.get('page', 1))
     per_page = 50
+    page = _int_arg("page")
+    years = db.execute(f"""
+        SELECT substr(meeting_date,1,4) AS y, SUM(vote='yes') AS yes, SUM(vote='no') AS no,
+               SUM(vote='abstain') AS abstain, COUNT(*) AS total
+        FROM councilor_vote_records WHERE councilor_id IN ({ph}) GROUP BY y ORDER BY y""", ids).fetchall()
+    year_list = [r["y"] for r in years]
+    year = request.args.get("year", "")
+    if year not in year_list:
+        year = ""
 
-    terms = db.execute("SELECT * FROM councilors WHERE name = ? ORDER BY start_date",
-                       (councilor['name'],)).fetchall()
-    term_ids = [t['id'] for t in terms]
-    ph = ','.join('?' * len(term_ids))
+    # This-term tallies (current councilors only)
+    term = None
+    if person["current"]:
+        term = next((t for t in term_tallies(db) if t["name"] == person["name"]), None)
 
-    vote_summary = db.execute(f"""
-        SELECT vote, COUNT(*) as cnt
-        FROM councilor_vote_records WHERE councilor_id IN ({ph})
-        GROUP BY vote
-    """, term_ids).fetchall()
+    sel = next((r for r in years if r["y"] == year), None) if year else None
+    no_total = sel["no"] if sel else person["no"]
+    rows = _councilor_no_votes(db, ids, year or None, per_page, (page - 1) * per_page)
+    vmap = vote_map(db, [r["action_id"] for r in rows])
+    pages = max(1, (no_total + per_page - 1) // per_page)
 
-    dissent_total = db.execute(f"""
-        SELECT COUNT(*) FROM councilor_vote_records
-        WHERE councilor_id IN ({ph}) AND vote = 'no'
-    """, term_ids).fetchone()[0]
+    # Agreement with colleagues on split votes (any no or abstain), within the year filter
+    yr_sql, yr_params = ("AND substr(me.meeting_date,1,4) = ?", [year]) if year else ("", [])
+    agree = db.execute(f"""
+        SELECT o.councilor_name AS name, MIN(o.councilor_id) AS oid,
+               SUM(o.vote = me.vote) AS same, COUNT(*) AS n
+        FROM councilor_vote_records me
+        JOIN councilor_vote_records o ON o.action_id = me.action_id AND o.councilor_id <> me.councilor_id
+        WHERE me.councilor_id IN ({ph}) {yr_sql}
+          AND me.action_id IN (SELECT action_id FROM councilor_vote_records
+                               GROUP BY action_id HAVING SUM(vote <> 'yes') > 0)
+        GROUP BY o.councilor_name HAVING n >= 5
+        ORDER BY 1.0 * SUM(o.vote = me.vote) / COUNT(*) DESC, n DESC""", ids + yr_params).fetchall()
+    people = _council_people(db)
+    agree = [dict(r, pct=100.0 * r["same"] / r["n"], id=people.get(r["name"], {}).get("id", r["oid"]),
+                  party=people.get(r["name"], {}).get("party")) for r in agree]
 
-    dissents = db.execute(f"""
-        SELECT cvr.meeting_date, cvr.meeting_id, cvr.item_number,
-               ca.description, ca.outcome,
-               ai.vendor, ai.amount, ai.id as item_id
-        FROM councilor_vote_records cvr
-        JOIN council_actions ca ON ca.id = cvr.action_id
-        LEFT JOIN agenda_items ai ON ai.id = (
-            SELECT MIN(a2.id) FROM agenda_items a2
-            WHERE a2.meeting_id = cvr.meeting_id AND a2.item_number = cvr.item_number
-        )
-        WHERE cvr.councilor_id IN ({ph}) AND cvr.vote = 'no'
-        ORDER BY cvr.meeting_date DESC
-        LIMIT ? OFFSET ?
-    """, term_ids + [per_page, (page - 1) * per_page]).fetchall()
+    # Motions and seconds, matched on last name within this person's terms
+    names = [last] + [k for k, v in _MOTION_FIXES.items() if v == last]
+    nph = ",".join("?" * len(names))
+    span_sql = " OR ".join("(meeting_date >= ? AND meeting_date < ?)" for _ in person["terms"])
+    span_params = []
+    for t in person["terms"]:
+        span_params += [t["start_date"], t["end_date"] or "9999-12-31"]
+    motions = db.execute(f"""
+        SELECT SUM(motion_by IN ({nph})) AS moved, SUM(seconded_by IN ({nph})) AS seconded,
+               SUM(motion_by IN ({nph}) AND meeting_date >= ?) AS moved_term,
+               SUM(seconded_by IN ({nph}) AND meeting_date >= ?) AS seconded_term
+        FROM council_actions WHERE action_type = 'vote' AND ({span_sql})""",
+        names + names + names + [CURRENT_TERM_START] + names + [CURRENT_TERM_START] + span_params).fetchone()
+
+    # Confirmations and other appointments this person voted against (from the minutes text)
+    opposed = []
+    for r in db.execute(f"""
+            SELECT id, meeting_id, meeting_date, action_type, person_name, person_city, position_title,
+                   dissenting_votes FROM council_actions
+            WHERE action_type IN ('confirmation','nomination','resignation')
+              AND COALESCE(dissenting_votes,'') <> '' AND ({span_sql})
+            ORDER BY meeting_date DESC""", span_params):
+        dn = normalize_dissent_names(r["dissenting_votes"])
+        if last in dn or "ALL" in dn:
+            opposed.append(dict(r, others=[n for n in dn if n != last]))
 
     db.close()
-    return render_template('councilor_detail.html', councilor=councilor, terms=terms,
-                           vote_summary=vote_summary, dissents=dissents,
-                           dissent_total=dissent_total, page=page, per_page=per_page)
+    return render_template('councilor_detail.html', councilor=councilor, person=person, term=term,
+                           years=years, year=year, rows=rows, vote_map=vmap, page=page, pages=pages,
+                           no_total=no_total, agree=agree, motions=motions, opposed=opposed,
+                           term_start=CURRENT_TERM_START, last=last)
+
+
+@app.route('/councilor/<int:councilor_id>/no-votes.csv')
+def councilor_no_votes_csv(councilor_id):
+    db = get_db()
+    councilor = db.execute("SELECT * FROM councilors WHERE id = ?", (councilor_id,)).fetchone()
+    if not councilor:
+        db.close()
+        abort(404)
+    person = _council_people(db)[councilor["name"]]
+    year = request.args.get("year", "")
+    year = year if re.fullmatch(r"\d{4}", year) else None
+    rows = _councilor_no_votes(db, person["ids"], year)
+    vmap = vote_map(db, [r["action_id"] for r in rows])
+    db.close()
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["date", "item", "vendor", "department", "description", "amount", "outcome",
+                "no_votes", "councilors_voting_no", "only_no_vote", "url"])
+    for r in rows:
+        nos = [v["name"] for v in vmap.get(r["action_id"], []) if v["vote"] == "no"]
+        w.writerow([r["meeting_date"], f'{r["item_number"] or ""}{r["sub_item"] or ""}', r["vendor"] or "",
+                    normalize_dept(r["department"]) or "", (r["item_desc"] or r["action_desc"] or "").strip(),
+                    r["amount"] if r["amount"] is not None else "", r["outcome"] or "", r["n_no"],
+                    "; ".join(nos), "yes" if r["n_no"] == 1 else "no",
+                    f'https://executivecouncilnh.com/item/{r["item_id"]}' if r["item_id"]
+                    else f'https://executivecouncilnh.com/meeting/{r["meeting_id"]}'])
+    slug = re.sub(r"[^a-z0-9]+", "-", person["name"].lower()).strip("-")
+    fname = f"{slug}-no-votes{'-' + year if year else ''}.csv"
+    return Response(out.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename={fname}"})
+
+
+# ─── Vendors, departments, item browser and search (redesign) ───
+
+def _int_arg(name, default=1, lo=1):
+    try:
+        return max(lo, int(request.args.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+# One recorded vote per agenda item: the exact sub-item match first, else a vote on the whole
+# item number; a split vote wins over a unanimous one. (SQLite cannot see `ai` in this subquery's
+# ORDER BY, but the WHERE only admits the exact sub-item or a blank one, so "non-blank first" is
+# the same thing.)
+# Item numbers are sometimes zero-padded in council_actions ("06" vs "6"), so compare without leading zeros.
+# Agenda numbers are never padded; actions pad to 2 or 3 digits. An IN list keeps the index usable.
+_CA_MATCH = """ca2.meeting_id = ai.meeting_id AND ca2.action_type = 'vote'
+      AND ca2.item_number IN (ai.item_number, '0' || ai.item_number, '00' || ai.item_number)
+      AND (COALESCE(ca2.sub_item,'') = COALESCE(ai.sub_item,'') OR COALESCE(ca2.sub_item,'') = '')"""
+ITEM_ACTION_JOIN = f"""LEFT JOIN council_actions ca ON ca.id = (
+    SELECT ca2.id FROM council_actions ca2 WHERE {_CA_MATCH}
+    ORDER BY (COALESCE(ca2.sub_item,'') <> '') DESC,
+             (COALESCE(ca2.dissenting_votes,'') <> '') DESC, ca2.id LIMIT 1)"""
+# Meetings where the late flag is stuck on (more than LATE_FLAG_MAX_SHARE of items flagged): ignore it there.
+LATE_BAD_MEETINGS = f"""(SELECT meeting_id FROM agenda_items GROUP BY meeting_id
+    HAVING SUM(is_late_item = 1) > {LATE_FLAG_MAX_SHARE} * COUNT(*))"""
+ITEM_COLS = f"""ai.id, ai.meeting_id, ai.item_number, ai.sub_item, ai.department, ai.description, ai.amount,
+    ai.vendor, ai.vendor_city, ai.vendor_state, ai.item_type, ai.is_tabled, ai.is_late_item,
+    ai.is_consent_calendar, ai.download_url, m.meeting_date, ca.id AS action_id,
+    CASE WHEN ai.meeting_id IN {LATE_BAD_MEETINGS} THEN 0 ELSE 1 END AS late_ok,
+    CASE WHEN ai.meeting_id IN (SELECT meeting_id FROM agenda_items GROUP BY meeting_id
+         HAVING SUM(is_consent_calendar = 1) > {CONSENT_FLAG_MAX_SHARE} * COUNT(*)) THEN 0 ELSE 1 END AS consent_ok,
+    CASE WHEN ca.outcome = 'denied' AND UPPER(LTRIM(ca.description)) LIKE 'TABLED%' THEN 'tabled'
+         ELSE ca.outcome END AS outcome,
+    ca.dissenting_votes"""
+ITEM_SPLIT_EXISTS = f"""EXISTS (SELECT 1 FROM council_actions ca2 WHERE {_CA_MATCH}
+      AND COALESCE(ca2.dissenting_votes,'') <> '')"""
+ITEM_TABLED_EXISTS = f"""(ai.is_tabled = 1 OR EXISTS (SELECT 1 FROM council_actions ca2 WHERE {_CA_MATCH}
+      AND (ca2.outcome = 'tabled' OR UPPER(LTRIM(ca2.description)) LIKE 'TABLED%')))"""
+
+_VENDOR_SUFFIX = re.compile(r"[,.]?\s+(inc|llc|llp|pllc|corp|corporation|co|ltd|lp|pc)\.?$", re.I)
+
+
+def vendor_core(name):
+    """'Gordon-Darby NHOST Services Inc.' -> 'Gordon-Darby NHOST Services' (for matching text)."""
+    n = (name or "").strip()
+    for _ in range(2):
+        n = _VENDOR_SUFFIX.sub("", n).strip(" ,.")
+    return n
+
+
+def clean_place(city, state):
+    """Vendor city/state, dropping parser debris like city 'Inc.' / state 'St'."""
+    city = (city or "").strip()
+    state = (state or "").strip()
+    city = re.sub(r"^(?:inc|llc|corp|ltd)\.?\s+of\s+", "", city, flags=re.I)
+    if (city.rstrip(".").lower() in ("inc", "llc", "corp", "ltd", "co", "lp") or len(city) < 2
+            or len(city) > 30 or not city[:1].isupper()):
+        city = ""
+    if not re.fullmatch(r"[A-Z]{2}", state):
+        state = ""
+    return ", ".join(p for p in (city, state) if p)
+
+
+def dept_variants(db, name):
+    """Every raw department spelling that normalizes to `name`."""
+    norm = normalize_dept(name)
+    return [r[0] for r in db.execute(
+        "SELECT DISTINCT department FROM agenda_items WHERE department IS NOT NULL AND department <> ''")
+        if normalize_dept(r[0]) == norm]
+
+
+def dept_options(db):
+    """[(normalized name, item count)] for select boxes, alphabetical by display name."""
+    counts = {}
+    for d, n in db.execute("""SELECT department, COUNT(*) FROM agenda_items
+                              WHERE department IS NOT NULL AND department <> '' GROUP BY department"""):
+        k = normalize_dept(d)
+        counts[k] = counts.get(k, 0) + n
+    return sorted(counts.items(), key=lambda x: dept_filter(x[0]).lower())
+
+
+def meeting_years(db):
+    return [r[0] for r in db.execute(
+        "SELECT DISTINCT SUBSTR(meeting_date,1,4) FROM meetings WHERE meeting_date IS NOT NULL ORDER BY 1 DESC")]
+
+
+def year_series(rows, key='year'):
+    """Fill gaps so a column chart shows every year between the first and last."""
+    by = {r[key]: r for r in rows if r[key]}
+    if not by:
+        return []
+    out = []
+    for y in range(int(min(by)), int(max(by)) + 1):
+        r = by.get(str(y))
+        out.append({'year': str(y), 'items': r['items'] if r else 0, 'spending': (r['spending'] if r else 0) or 0})
+    return out
 
 
 @app.route('/vendors')
 def vendors():
     db = get_db()
-    page = int(request.args.get('page', 1))
-    search = request.args.get('q', '')
+    page = _int_arg('page')
+    search = request.args.get('q', '').strip()
     sort = request.args.get('sort', 'amount')
+    yfrom = request.args.get('from', '').strip()
+    yto = request.args.get('to', '').strip()
     per_page = 50
 
-    where = "WHERE ai.vendor IS NOT NULL"
+    vnorm = VENDOR_NORM_SQL.format(col='ai.vendor')
+    where = ["ai.vendor IS NOT NULL", "ai.vendor <> ''"]
     params = []
-    if search:
-        where += " AND ai.vendor LIKE ?"
-        params.append(f'%{search}%')
-    else:
-        where += " AND ai.amount > 0"
+    for w in search.split()[:8]:
+        where.append("ai.vendor LIKE ?")
+        params.append(f'%{w}%')
+    if yfrom.isdigit():
+        where.append("m.meeting_date >= ?")
+        params.append(f"{yfrom}-01-01")
+    if yto.isdigit():
+        where.append("m.meeting_date <= ?")
+        params.append(f"{yto}-12-31")
+    where_sql = " AND ".join(where)
 
     sort_map = {
-        'amount': 'total_amount DESC',
-        'items': 'item_count DESC',
-        'name': 'vendor ASC',
-        'recent': 'last_seen DESC',
+        'amount': 'total_amount IS NULL, total_amount DESC',
+        'items': 'item_count DESC, total_amount DESC',
+        'recent': 'last_seen DESC, total_amount DESC',
+        'name': 'vendor COLLATE NOCASE',
     }
-    order = sort_map.get(sort, 'total_amount DESC')
+    if sort not in sort_map:
+        sort = 'amount'
 
-    vnorm = VENDOR_NORM_SQL.format(col='ai.vendor')
-    vendors_list = db.execute(f"""
-        SELECT {vnorm} as vendor, COUNT(*) as item_count, SUM(ai.amount) as total_amount,
-               MIN(m.meeting_date) as first_seen, MAX(m.meeting_date) as last_seen
-        FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        {where}
-        GROUP BY {vnorm}
-        ORDER BY {order}
-        LIMIT ? OFFSET ?
-    """, params + [per_page, (page - 1) * per_page]).fetchall()
+    vendors_list = [dict(r) for r in db.execute(f"""
+        SELECT {vnorm} AS vendor, COUNT(*) AS item_count,
+               SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) AS total_amount,
+               MIN(m.meeting_date) AS first_seen, MAX(m.meeting_date) AS last_seen
+        FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        WHERE {where_sql}
+        GROUP BY 1 ORDER BY {sort_map[sort]}
+        LIMIT ? OFFSET ?""", params + [per_page, (page - 1) * per_page])]
 
-    total = db.execute(f"""
-        SELECT COUNT(DISTINCT {vnorm}) FROM agenda_items ai {where}
-    """, params).fetchone()[0]
+    total = db.execute(f"""SELECT COUNT(DISTINCT {vnorm}) FROM agenda_items ai
+                           JOIN meetings m ON m.id = ai.meeting_id WHERE {where_sql}""", params).fetchone()[0]
 
+    # Location from each vendor's most recent item that has one
+    names = [v['vendor'] for v in vendors_list]
+    places = {}
+    if names:
+        ph = ",".join("?" * len(names))
+        for r in db.execute(f"""
+            SELECT {vnorm} AS v, ai.vendor_city, ai.vendor_state, MAX(m.meeting_date)
+            FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+            WHERE ai.vendor IS NOT NULL AND (ai.vendor_city IS NOT NULL OR ai.vendor_state IS NOT NULL)
+              AND {vnorm} IN ({ph}) GROUP BY 1""", names):
+            places[r['v']] = clean_place(r['vendor_city'], r['vendor_state'])
+    for v in vendors_list:
+        v['place'] = places.get(v['vendor'], '')
+
+    years = meeting_years(db)
     db.close()
+    pages = max(1, -(-total // per_page))
     return render_template('vendors.html', vendors=vendors_list, search=search,
-                           page=page, total=total, per_page=per_page, sort=sort)
+                           page=page, pages=pages, total=total, per_page=per_page, sort=sort,
+                           yfrom=yfrom, yto=yto, years=years)
 
 
 @app.route('/vendor/<path:vendor_name>')
 def vendor_detail(vendor_name):
     db = get_db()
-    page = int(request.args.get('page', 1))
-    per_page = 50
     # Normalize the incoming name so "Pike Industries, Inc." and "Pike Industries Inc." both work
     normalized = normalize_vendor(vendor_name)
     vnorm = VENDOR_NORM_SQL.format(col='ai.vendor')
     items = db.execute(f"""
-        SELECT ai.*, m.meeting_date,
-               ca.outcome, ca.dissenting_votes
-        FROM agenda_items ai
+        SELECT {ITEM_COLS} FROM agenda_items ai
         JOIN meetings m ON m.id = ai.meeting_id
-        LEFT JOIN council_actions ca ON ca.id = (
-            SELECT ca2.id FROM council_actions ca2
-            WHERE ca2.meeting_id = ai.meeting_id AND ca2.item_number = ai.item_number
-              AND ca2.action_type = 'vote'
-            ORDER BY ca2.dissenting_votes IS NOT NULL DESC, ca2.id
-            LIMIT 1
-        )
-        WHERE {vnorm} = ?
-        ORDER BY m.meeting_date DESC
-        LIMIT ? OFFSET ?
-    """, (normalized, per_page, (page - 1) * per_page)).fetchall()
-
-    if not items and page == 1:
+        {ITEM_ACTION_JOIN}
+        WHERE ai.vendor IS NOT NULL AND {vnorm} = ?
+        ORDER BY m.meeting_date DESC, CAST(ai.item_number AS INTEGER) DESC
+    """, (normalized,)).fetchall()
+    if not items:
+        db.close()
         abort(404)
 
-    total = db.execute(f"SELECT COUNT(*) FROM agenda_items ai WHERE {vnorm} = ?",
-                       (normalized,)).fetchone()[0]
-    total_value = db.execute(f"SELECT SUM(ai.amount) FROM agenda_items ai WHERE {vnorm} = ? AND ai.amount > 0",
-                             (normalized,)).fetchone()[0] or 0
+    total_value = sum(i['amount'] for i in items if i['amount'] and i['amount'] > 0)
+    first_seen, last_seen = items[-1]['meeting_date'], items[0]['meeting_date']
+    place = next((clean_place(i['vendor_city'], i['vendor_state']) for i in items
+                  if clean_place(i['vendor_city'], i['vendor_state'])), '')
 
-    # Summary data
-    date_range = db.execute(f"""
-        SELECT MIN(m.meeting_date) as first_seen, MAX(m.meeting_date) as last_seen
-        FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
-        WHERE {vnorm} = ?
-    """, (normalized,)).fetchone()
+    depts, years, types = {}, {}, {}
+    for i in items:
+        if i['department']:
+            d = depts.setdefault(normalize_dept(i['department']), {'name': normalize_dept(i['department']), 'count': 0, 'total': 0})
+            d['count'] += 1
+            d['total'] += i['amount'] if i['amount'] and i['amount'] > 0 else 0
+        y = years.setdefault(i['meeting_date'][:4], {'year': i['meeting_date'][:4], 'items': 0, 'spending': 0})
+        y['items'] += 1
+        y['spending'] += i['amount'] if i['amount'] and i['amount'] > 0 else 0
+        t = i['item_type'] or 'other'
+        types[t] = types.get(t, 0) + 1
+    depts = sorted(depts.values(), key=lambda d: (d['total'], d['count']), reverse=True)
+    yearly = year_series(years.values())
+    by_money = total_value > 0
+    ymax = max((y['spending'] if by_money else y['items']) for y in yearly) or 1
+    split_count = sum(1 for i in items if i['dissenting_votes'])
+    votes = vote_map(db, [i['action_id'] for i in items])
 
-    top_depts = db.execute(f"""
-        SELECT ai.department, COUNT(*) as cnt, SUM(ai.amount) as total
-        FROM agenda_items ai WHERE {vnorm} = ? AND ai.department IS NOT NULL
-        GROUP BY ai.department ORDER BY total DESC LIMIT 5
-    """, (normalized,)).fetchall()
-
-    type_breakdown = db.execute(f"""
-        SELECT ai.item_type, COUNT(*) as cnt, SUM(ai.amount) as total
-        FROM agenda_items ai WHERE {vnorm} = ?
-        GROUP BY ai.item_type ORDER BY cnt DESC
-    """, (normalized,)).fetchall()
-
-    # Vendor location from most recent item
-    location = db.execute(f"""
-        SELECT ai.vendor_city, ai.vendor_state FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        WHERE {vnorm} = ? AND (ai.vendor_city IS NOT NULL OR ai.vendor_state IS NOT NULL)
-        ORDER BY m.meeting_date DESC LIMIT 1
-    """, (normalized,)).fetchone()
+    # Agenda text often names a vendor the parser did not tag (about half of items have no vendor).
+    core = vendor_core(normalized)
+    # Match the first two words as a phrase: "Pike Industries" (not "Turnpike ... Brox Industries"),
+    # loose enough that "Gordon-Darby NHOST" still finds "Gordon-Darby NHOST Services, Inc."
+    core = " ".join(core.split()[:2]).rstrip(",.")
+    words = [core] if len(core) >= 4 else []
+    mentions, mention_total = [], 0
+    if words:
+        mw = "ai.description LIKE ?"
+        mp = [f"%{core}%"]
+        not_tagged = f"(ai.vendor IS NULL OR {vnorm} <> ?)"
+        mention_total = db.execute(f"SELECT COUNT(*) FROM agenda_items ai WHERE {mw} AND {not_tagged}",
+                                   mp + [normalized]).fetchone()[0]
+        mentions = db.execute(f"""
+            SELECT ai.id, ai.meeting_id, ai.item_number, ai.sub_item, ai.department, ai.description,
+                   ai.amount, ai.vendor, ai.item_type, ai.is_tabled, ai.is_late_item, m.meeting_date,
+                   CASE WHEN ai.meeting_id IN {LATE_BAD_MEETINGS} THEN 0 ELSE 1 END AS late_ok
+            FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+            WHERE {mw} AND {not_tagged}
+            ORDER BY m.meeting_date DESC LIMIT 25""", mp + [normalized]).fetchall()
 
     db.close()
-    return render_template('vendor_detail.html', vendor_name=normalized,
-                           items=items, total_value=total_value,
-                           total=total, page=page, per_page=per_page,
-                           date_range=date_range, top_depts=top_depts,
-                           type_breakdown=type_breakdown, location=location)
+    return render_template('vendor_detail.html', vendor_name=normalized, items=items,
+                           total_value=total_value, total=len(items), first_seen=first_seen,
+                           last_seen=last_seen, place=place, depts=depts, yearly=yearly, ymax=ymax,
+                           by_money=by_money, types=sorted(types.items(), key=lambda x: -x[1]),
+                           split_count=split_count, votes=votes, core=core,
+                           mentions=mentions, mention_total=mention_total)
+
+
+def _csv_response(rows, filename):
+    """rows: agenda item rows selected with ITEM_COLS."""
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(['meeting_date', 'item_number', 'sub_item', 'department', 'vendor', 'vendor_city',
+                'vendor_state', 'amount', 'item_type', 'outcome', 'voted_no', 'late_item', 'tabled',
+                'consent_calendar', 'description', 'item_url', 'source_document'])
+    for r in rows:
+        w.writerow([r['meeting_date'], r['item_number'], r['sub_item'] or '', dept_filter(r['department']),
+                    r['vendor'] or '', r['vendor_city'] or '', r['vendor_state'] or '',
+                    '' if r['amount'] is None else r['amount'], r['item_type'] or '', r['outcome'] or '',
+                    ', '.join(normalize_dissent_names(r['dissenting_votes'])),
+                    1 if r['is_late_item'] and r['late_ok'] else 0, 1 if r['is_tabled'] else 0,
+                    1 if r['is_consent_calendar'] and r['consent_ok'] else 0, r['description'] or '',
+                    f"{SITE_URL}/item/{r['id']}", r['download_url'] or ''])
+    return Response(out.getvalue(), mimetype='text/csv',
+                    headers={'Content-Disposition': f'attachment; filename="{filename}"'})
+
+
+@app.route('/export/vendor/<path:vendor_name>')
+def export_vendor_csv(vendor_name):
+    db = get_db()
+    normalized = normalize_vendor(vendor_name)
+    vnorm = VENDOR_NORM_SQL.format(col='ai.vendor')
+    rows = db.execute(f"""
+        SELECT {ITEM_COLS} FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        {ITEM_ACTION_JOIN}
+        WHERE ai.vendor IS NOT NULL AND {vnorm} = ?
+        ORDER BY m.meeting_date DESC, CAST(ai.item_number AS INTEGER) DESC""", (normalized,)).fetchall()
+    db.close()
+    if not rows:
+        abort(404)
+    slug = re.sub(r'[^A-Za-z0-9]+', '-', normalized).strip('-').lower()[:60] or 'vendor'
+    return _csv_response(rows, f"gc-vendor-{slug}.csv")
 
 
 @app.route('/departments')
 def departments():
     db = get_db()
-    search_q = request.args.get('q', '')
+    search_q = request.args.get('q', '').strip()
+    sort = request.args.get('sort', 'amount')
     raw_depts = db.execute("""
-        SELECT ai.department, COUNT(*) as item_count, SUM(ai.amount) as total_amount,
+        SELECT ai.department, COUNT(*) as item_count,
+               SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) as total_amount,
                COUNT(DISTINCT ai.meeting_id) as meetings,
                MIN(m.meeting_date) as first_seen, MAX(m.meeting_date) as last_seen
         FROM agenda_items ai
@@ -721,362 +1323,513 @@ def departments():
                 'first_seen': d['first_seen'],
                 'last_seen': d['last_seen'],
             }
-    depts = sorted(merged.values(), key=lambda x: x['total_amount'] or 0, reverse=True)
+    sort_keys = {
+        'amount': (lambda x: x['total_amount'] or 0, True),
+        'items': (lambda x: x['item_count'], True),
+        'recent': (lambda x: x['last_seen'] or '', True),
+        'name': (lambda x: dept_filter(x['department']).lower(), False),
+    }
+    if sort not in sort_keys:
+        sort = 'amount'
+    key, rev = sort_keys[sort]
+    depts = sorted(merged.values(), key=key, reverse=rev)
     if search_q:
-        sq = search_q.upper()
-        depts = [d for d in depts if sq in d['department'].upper()]
+        words = search_q.upper().split()
+        depts = [d for d in depts if all(w in d['department'].upper() for w in words)]
+    grand_total = sum(d['total_amount'] or 0 for d in depts)
     db.close()
-    return render_template('departments.html', departments=depts,
-                           search_q=search_q, total=len(depts))
+    return render_template('departments.html', departments=depts, sort=sort,
+                           search_q=search_q, total=len(depts), grand_total=grand_total)
 
 
 @app.route('/department/<path:dept_name>')
 def department_detail(dept_name):
     db = get_db()
-    page = int(request.args.get('page', 1))
-    year = request.args.get('year', '')
-    per_page = 50
+    year = request.args.get('year', '').strip()
+    if not (year.isdigit() and len(year) == 4):
+        year = ''
 
-    # Find all raw department names that normalize to this name
     norm_name = normalize_dept(dept_name)
-    all_raw = db.execute("SELECT DISTINCT department FROM agenda_items WHERE department IS NOT NULL").fetchall()
-    matching_raw = [r['department'] for r in all_raw if normalize_dept(r['department']) == norm_name]
+    matching_raw = dept_variants(db, norm_name)
     if not matching_raw:
+        db.close()
         abort(404)
     ph = ','.join('?' * len(matching_raw))
+    yf = " AND m.meeting_date >= ? AND m.meeting_date < ?" if year else ""
+    yp = [f"{year}-01-01", f"{int(year) + 1}-01-01"] if year else []
+    base = f"FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id WHERE ai.department IN ({ph})"
 
-    year_filter = ""
-    year_params = []
-    if year:
-        year_filter = " AND SUBSTR(m.meeting_date, 1, 4) = ?"
-        year_params = [year]
+    stats = db.execute(f"""
+        SELECT COUNT(*) items, SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) total_value,
+               COUNT(DISTINCT CASE WHEN ai.vendor <> '' THEN {VENDOR_NORM_SQL.format(col='ai.vendor')} END) vendors,
+               COUNT(DISTINCT ai.meeting_id) meetings, MIN(m.meeting_date) first_seen, MAX(m.meeting_date) last_seen,
+               SUM(ai.description LIKE '%sole source%') sole, SUM(ai.is_late_item = 1) late
+        {base}{yf}""", matching_raw + yp).fetchone()
 
-    # Top vendors for this department (normalized names)
+    yearly = year_series(db.execute(f"""
+        SELECT SUBSTR(m.meeting_date,1,4) year, COUNT(*) items,
+               SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) spending
+        {base} GROUP BY 1""", matching_raw).fetchall())
+    ymax = max((y['spending'] for y in yearly), default=0) or 1
+
     vnorm = VENDOR_NORM_SQL.format(col='ai.vendor')
     top_vendors = db.execute(f"""
-        SELECT {vnorm} as vendor, COUNT(*) as item_count, SUM(ai.amount) as total_amount
-        FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        WHERE ai.department IN ({ph}) AND ai.vendor IS NOT NULL AND ai.amount > 0{year_filter}
-        GROUP BY {vnorm} ORDER BY total_amount DESC LIMIT 15
-    """, matching_raw + year_params).fetchall()
+        SELECT {vnorm} AS vendor, COUNT(*) AS item_count,
+               SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) AS total_amount, MAX(m.meeting_date) last_seen
+        {base} AND ai.vendor IS NOT NULL AND ai.vendor <> ''{yf}
+        GROUP BY 1 ORDER BY total_amount IS NULL, total_amount DESC LIMIT 12""", matching_raw + yp).fetchall()
 
-    # Item type breakdown
     type_breakdown = db.execute(f"""
-        SELECT ai.item_type, COUNT(*) as cnt, SUM(ai.amount) as total
-        FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        WHERE ai.department IN ({ph}){year_filter}
-        GROUP BY ai.item_type ORDER BY cnt DESC
-    """, matching_raw + year_params).fetchall()
+        SELECT COALESCE(ai.item_type,'other') item_type, COUNT(*) cnt,
+               SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) total
+        {base}{yf} GROUP BY 1 ORDER BY cnt DESC""", matching_raw + yp).fetchall()
 
-    # Items
     items = db.execute(f"""
-        SELECT ai.*, m.meeting_date,
-               ca.outcome, ca.dissenting_votes
-        FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        LEFT JOIN council_actions ca ON ca.id = (
-            SELECT ca2.id FROM council_actions ca2
-            WHERE ca2.meeting_id = ai.meeting_id AND ca2.item_number = ai.item_number
-              AND ca2.action_type = 'vote'
-            ORDER BY ca2.dissenting_votes IS NOT NULL DESC, ca2.id
-            LIMIT 1
-        )
-        WHERE ai.department IN ({ph}){year_filter}
-        ORDER BY m.meeting_date DESC
-        LIMIT ? OFFSET ?
-    """, matching_raw + year_params + [per_page, (page - 1) * per_page]).fetchall()
+        SELECT {ITEM_COLS} FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        {ITEM_ACTION_JOIN}
+        WHERE ai.department IN ({ph}){yf}
+        ORDER BY m.meeting_date DESC, CAST(ai.item_number AS INTEGER) LIMIT 25""", matching_raw + yp).fetchall()
 
-    total = db.execute(f"""
-        SELECT COUNT(*) FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        WHERE ai.department IN ({ph}){year_filter}
-    """, matching_raw + year_params).fetchone()[0]
-    total_value = db.execute(f"""
-        SELECT SUM(ai.amount) FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        WHERE ai.department IN ({ph}) AND ai.amount > 0{year_filter}
-    """, matching_raw + year_params).fetchone()[0]
-
-    # Available years for this department
-    years = db.execute(f"""
-        SELECT DISTINCT SUBSTR(m.meeting_date, 1, 4) as y
-        FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
-        WHERE ai.department IN ({ph})
-        ORDER BY y DESC
-    """, matching_raw).fetchall()
-
-    # Yearly spending for chart
-    yearly_spending = db.execute(f"""
-        SELECT SUBSTR(m.meeting_date, 1, 4) as year, SUM(ai.amount) as spending
-        FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
-        WHERE ai.department IN ({ph}) AND ai.amount > 0
-        GROUP BY SUBSTR(m.meeting_date, 1, 4)
-        ORDER BY year
-    """, matching_raw).fetchall()
+    split_total = db.execute(f"SELECT COUNT(*) {base}{yf} AND {ITEM_SPLIT_EXISTS}",
+                             matching_raw + yp).fetchone()[0]
+    split = db.execute(f"""
+        SELECT {ITEM_COLS} FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        {ITEM_ACTION_JOIN}
+        WHERE ai.department IN ({ph}){yf} AND COALESCE(ca.dissenting_votes,'') <> ''
+        ORDER BY m.meeting_date DESC LIMIT 12""", matching_raw + yp).fetchall()
+    votes = vote_map(db, [r['action_id'] for r in list(items) + list(split)])
 
     db.close()
-    return render_template('department_detail.html', dept_name=norm_name, items=items,
-                           top_vendors=top_vendors, type_breakdown=type_breakdown,
-                           total=total, total_value=total_value or 0,
-                           page=page, per_page=per_page,
-                           year=year, years=years,
-                           yearly_spending=yearly_spending)
+    return render_template('department_detail.html', dept_name=norm_name, year=year, stats=stats,
+                           yearly=yearly, ymax=ymax, top_vendors=top_vendors,
+                           type_breakdown=type_breakdown, items=items, split=split,
+                           split_total=split_total, votes=votes)
+
+
+def parse_amount(text):
+    """'$1,250,000' / '250k' / '1.5m' -> float, else None."""
+    t = (text or '').strip().lower().replace('$', '').replace(',', '')
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([kmb]?)", t)
+    if not m:
+        return None
+    return float(m.group(1)) * {'': 1, 'k': 1e3, 'm': 1e6, 'b': 1e9}[m.group(2)]
+
+
+ITEM_SORTS = {
+    'date': "m.meeting_date DESC, CAST(ai.item_number AS INTEGER), ai.sub_item",
+    'oldest': "m.meeting_date, CAST(ai.item_number AS INTEGER), ai.sub_item",
+    'amount': "ai.amount IS NULL, ai.amount DESC, m.meeting_date DESC",
+}
+
+
+def item_browse_filters(db, args):
+    """Filters shared by /items and /items.csv. Returns (where_sql, params, f)."""
+    f = {k: args.get(k, '').strip() for k in ('q', 'year', 'dept', 'type', 'min', 'sort')}
+    for k in ('sole', 'late', 'tabled', 'split'):
+        f[k] = args.get(k) in ('1', 'on', 'true')
+    if f['sort'] not in ITEM_SORTS:
+        f['sort'] = 'date'
+    where, params = ["1=1"], []
+    # Word-split AND so "gordon darby" matches "Gordon-Darby"
+    for w in f['q'].split()[:8]:
+        where.append("(ai.description LIKE ? OR ai.vendor LIKE ? OR ai.department LIKE ?)")
+        params += [f"%{w}%"] * 3
+    if f['year'].isdigit() and len(f['year']) == 4:
+        where.append("m.meeting_date >= ? AND m.meeting_date < ?")
+        params += [f"{f['year']}-01-01", f"{int(f['year']) + 1}-01-01"]
+    else:
+        f['year'] = ''
+    if f['type']:
+        where.append("ai.item_type = ?")
+        params.append(f['type'])
+    if f['dept']:
+        variants = dept_variants(db, f['dept']) or [f['dept']]
+        where.append(f"ai.department IN ({','.join('?' * len(variants))})")
+        params += variants
+        f['dept'] = normalize_dept(f['dept'])
+    min_amount = parse_amount(f['min'])
+    if min_amount:
+        where.append("ai.amount >= ?")
+        params.append(min_amount)
+    elif f['min']:
+        f['min'] = ''
+    if f['sole']:
+        where.append("ai.description LIKE '%sole source%'")
+    if f['late']:
+        where.append(f"ai.is_late_item = 1 AND ai.meeting_id NOT IN {LATE_BAD_MEETINGS}")
+    if f['tabled']:
+        where.append(ITEM_TABLED_EXISTS)
+    if f['split']:
+        where.append(ITEM_SPLIT_EXISTS)
+    return " AND ".join(where), params, f
 
 
 @app.route('/items')
 def items_browse():
     db = get_db()
-    page = int(request.args.get('page', 1))
-    item_type = request.args.get('type', '')
-    year = request.args.get('year', '')
-    dept = request.args.get('dept', '')
-    search_q = request.args.get('q', '')
+    page = _int_arg('page')
     per_page = 50
+    where, params, f = item_browse_filters(db, request.args)
 
-    where_parts = ['1=1']
-    params = []
-    if search_q:
-        where_parts.append("(ai.description LIKE ? OR ai.vendor LIKE ?)")
-        params.extend([f'%{search_q}%', f'%{search_q}%'])
-    if item_type:
-        where_parts.append("ai.item_type = ?")
-        params.append(item_type)
-    if year:
-        where_parts.append("SUBSTR(m.meeting_date, 1, 4) = ?")
-        params.append(year)
-    if dept:
-        # Match all raw variants of this normalized department
-        norm = normalize_dept(dept)
-        all_raw = db.execute("SELECT DISTINCT department FROM agenda_items WHERE department IS NOT NULL").fetchall()
-        matching = [r['department'] for r in all_raw if normalize_dept(r['department']) == norm]
-        if matching:
-            ph = ','.join('?' * len(matching))
-            where_parts.append(f"ai.department IN ({ph})")
-            params.extend(matching)
-
-    where = ' AND '.join(where_parts)
+    summary = db.execute(f"""
+        SELECT COUNT(*) n, SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) value
+        FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id WHERE {where}""", params).fetchone()
+    total = summary['n']
+    pages = max(1, -(-total // per_page))
+    page = min(page, pages)
 
     items = db.execute(f"""
-        SELECT ai.*, m.meeting_date,
-               ca.outcome, ca.dissenting_votes
-        FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        LEFT JOIN council_actions ca ON ca.id = (
-            SELECT ca2.id FROM council_actions ca2
-            WHERE ca2.meeting_id = ai.meeting_id AND ca2.item_number = ai.item_number
-              AND ca2.action_type = 'vote'
-            ORDER BY ca2.dissenting_votes IS NOT NULL DESC, ca2.id
-            LIMIT 1
-        )
+        SELECT {ITEM_COLS} FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        {ITEM_ACTION_JOIN}
         WHERE {where}
-        ORDER BY m.meeting_date DESC, ai.item_number
-        LIMIT ? OFFSET ?
-    """, params + [per_page, (page - 1) * per_page]).fetchall()
+        ORDER BY {ITEM_SORTS[f['sort']]}
+        LIMIT ? OFFSET ?""", params + [per_page, (page - 1) * per_page]).fetchall()
+    votes = vote_map(db, [i['action_id'] for i in items if i['dissenting_votes']])
 
-    total = db.execute(f"""
-        SELECT COUNT(*) FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        WHERE {where}
-    """, params).fetchone()[0]
-
-    # Get filter options
-    years = db.execute("SELECT DISTINCT SUBSTR(meeting_date, 1, 4) as y FROM meetings ORDER BY y DESC").fetchall()
-    types = db.execute("SELECT DISTINCT item_type FROM agenda_items WHERE item_type IS NOT NULL ORDER BY item_type").fetchall()
-
+    years = meeting_years(db)
+    types = [r[0] for r in db.execute(
+        "SELECT DISTINCT item_type FROM agenda_items WHERE item_type IS NOT NULL ORDER BY item_type")]
+    depts = dept_options(db)
     db.close()
-    return render_template('items.html', items=items, total=total,
-                           page=page, per_page=per_page,
-                           item_type=item_type, year=year, dept=dept,
-                           search_q=search_q, years=years, types=types)
+
+    active = any(f[k] for k in ('q', 'year', 'dept', 'type', 'min', 'sole', 'late', 'tabled', 'split'))
+    return render_template('items.html', items=items, total=total, total_value=summary['value'] or 0,
+                           page=page, pages=pages, per_page=per_page, f=f, active=active,
+                           years=years, types=types, depts=depts, votes=votes,
+                           csv_query=request.query_string.decode())
+
+
+@app.route('/items.csv')
+def items_csv():
+    db = get_db()
+    where, params, f = item_browse_filters(db, request.args)
+    rows = db.execute(f"""
+        SELECT {ITEM_COLS} FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        {ITEM_ACTION_JOIN}
+        WHERE {where}
+        ORDER BY {ITEM_SORTS[f['sort']]} LIMIT 20000""", params).fetchall()
+    db.close()
+    return _csv_response(rows, f"gc-items-{datetime.now():%Y%m%d}.csv")
+
+
+@app.template_filter('hl')
+def highlight_filter(text, query, width=None):
+    """Escape text and wrap each query word in <mark>. With width, trim to a window around the first hit."""
+    from markupsafe import Markup, escape
+    text = text or ''
+    words = sorted({w for w in (query or '').split() if len(w) >= 2}, key=len, reverse=True)
+    pat = re.compile('|'.join(re.escape(w) for w in words), re.I) if words else None
+    if width and len(text) > width:
+        hit = pat.search(text) if pat else None
+        start = max(0, (hit.start() if hit else 0) - width // 3)
+        if start:
+            sp = text.find(' ', start)
+            start = sp + 1 if 0 <= sp < start + 20 else start
+        end = min(len(text), start + width)
+        text = ('…' if start else '') + text[start:end].rstrip() + ('…' if end < len(text) else '')
+    if not pat:
+        return escape(text)
+    out, last = [], 0
+    for m in pat.finditer(text):
+        out += [escape(text[last:m.start()]), Markup('<mark>'), escape(m.group(0)), Markup('</mark>')]
+        last = m.end()
+    out.append(escape(text[last:]))
+    return Markup('').join(out)
 
 
 @app.route('/search')
 def search():
     db = get_db()
-    q = request.args.get('q', '')
+    q = request.args.get('q', '').strip()
     item_type = request.args.get('type', '')
-    page = int(request.args.get('page', 1))
-    per_page = 50
+    page = _int_arg('page')
+    per_page = 30
+    empty = dict(query=q, item_type=item_type, results=[], total=0, page=1, pages=1, per_page=per_page,
+                 personnel=[], personnel_total=0, councilors=[], vendors=[], vendor_total=0,
+                 departments=[], types=[])
 
-    if not q or len(q) < 2:
+    if len(q) < 2:
         db.close()
-        return render_template('search.html', results=[], query=q, item_type=item_type,
-                               total=0, page=1, per_page=per_page,
-                               personnel=[], personnel_total=0)
+        return render_template('search.html', **empty)
 
     # Split query into words so "gordon darby" matches "Gordon-Darby"
-    # and "chris ellms" matches "Christopher Ellms"
-    words = q.split()
-    word_clauses = []
-    params = []
-    for word in words:
-        word_clauses.append("(ai.description LIKE ? OR ai.vendor LIKE ? OR ai.department LIKE ?)")
-        params.extend([f'%{word}%', f'%{word}%', f'%{word}%'])
-    where = " AND ".join(word_clauses)
+    # and "chris ellms" matches "Christopher Ellms" (AND across words)
+    words = q.split()[:8]
+    where = " AND ".join("(ai.description LIKE ? OR ai.vendor LIKE ? OR ai.department LIKE ?)" for _ in words)
+    params = [p for w in words for p in (f'%{w}%',) * 3]
+    types = db.execute(f"""SELECT COALESCE(ai.item_type,'other') t, COUNT(*) n FROM agenda_items ai
+                           WHERE {where} GROUP BY 1 ORDER BY n DESC""", params).fetchall()
     if item_type:
         where += " AND ai.item_type = ?"
         params.append(item_type)
 
+    total = db.execute(f"SELECT COUNT(*) FROM agenda_items ai WHERE {where}", params).fetchone()[0]
+    pages = max(1, -(-total // per_page))
+    page = min(page, pages)
     results = db.execute(f"""
-        SELECT ai.*, m.meeting_date
-        FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
+        SELECT {ITEM_COLS} FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        {ITEM_ACTION_JOIN}
         WHERE {where}
-        ORDER BY m.meeting_date DESC
-        LIMIT ? OFFSET ?
-    """, params + [per_page, (page - 1) * per_page]).fetchall()
+        ORDER BY m.meeting_date DESC, CAST(ai.item_number AS INTEGER)
+        LIMIT ? OFFSET ?""", params + [per_page, (page - 1) * per_page]).fetchall()
 
-    total = db.execute(f"""
-        SELECT COUNT(*) FROM agenda_items ai
-        JOIN meetings m ON m.id = ai.meeting_id
-        WHERE {where}
-    """, params).fetchone()[0]
+    ctx = dict(empty, results=results, total=total, page=page, pages=pages, types=types)
 
-    # Also search personnel actions — same word-split logic
-    p_clauses = []
-    p_params = []
-    for word in words:
-        p_clauses.append("(ca.person_name LIKE ? OR ca.position_title LIKE ? OR ca.description LIKE ?)")
-        p_params.extend([f'%{word}%', f'%{word}%', f'%{word}%'])
-    p_where = " AND ".join(p_clauses)
+    if page == 1:
+        # Councilors
+        cw = " AND ".join("name LIKE ?" for _ in words)
+        ctx['councilors'] = db.execute(f"""SELECT id, name, district, party, start_date, end_date
+            FROM councilors WHERE {cw} ORDER BY end_date IS NOT NULL, start_date DESC""",
+                                       [f'%{w}%' for w in words]).fetchall()
 
-    personnel = db.execute(f"""
-        SELECT ca.*, m.meeting_date as mdate,
-               (SELECT MIN(a2.id) FROM agenda_items a2
-                WHERE a2.meeting_id = ca.meeting_id AND a2.item_number = ca.item_number) as item_id
-        FROM council_actions ca
-        JOIN meetings m ON m.id = ca.meeting_id
-        WHERE ca.action_type IN ('confirmation', 'nomination', 'resignation')
-          AND {p_where}
-        ORDER BY m.meeting_date DESC
-        LIMIT 20
-    """, p_params).fetchall()
+        # Appointments: same word-split logic over names and positions
+        p_where = " AND ".join("(ca.person_name LIKE ? OR ca.position_title LIKE ? OR ca.description LIKE ?)"
+                               for _ in words)
+        p_params = [p for w in words for p in (f'%{w}%',) * 3]
+        ctx['personnel'] = db.execute(f"""
+            SELECT ca.id, ca.action_type, ca.person_name, ca.person_city, ca.position_title, ca.description,
+                   ca.meeting_id, ca.item_number, m.meeting_date AS mdate,
+                   (SELECT MIN(a2.id) FROM agenda_items a2
+                    WHERE a2.meeting_id = ca.meeting_id AND a2.item_number = ca.item_number) AS item_id
+            FROM council_actions ca JOIN meetings m ON m.id = ca.meeting_id
+            WHERE ca.action_type IN ('confirmation', 'nomination', 'resignation') AND {p_where}
+            ORDER BY m.meeting_date DESC LIMIT 8""", p_params).fetchall()
+        ctx['personnel_total'] = db.execute(f"""
+            SELECT COUNT(*) FROM council_actions ca
+            WHERE ca.action_type IN ('confirmation', 'nomination', 'resignation') AND {p_where}""",
+                                            p_params).fetchone()[0]
 
-    personnel_total = db.execute(f"""
-        SELECT COUNT(*) FROM council_actions ca
-        WHERE ca.action_type IN ('confirmation', 'nomination', 'resignation')
-          AND {p_where}
-    """, p_params).fetchone()[0]
+        # Vendors whose tagged name matches every word
+        vnorm = VENDOR_NORM_SQL.format(col='ai.vendor')
+        vw = " AND ".join("ai.vendor LIKE ?" for _ in words)
+        vp = [f'%{w}%' for w in words]
+        ctx['vendors'] = db.execute(f"""
+            SELECT {vnorm} AS vendor, COUNT(*) AS item_count,
+                   SUM(CASE WHEN ai.amount > 0 THEN ai.amount END) AS total_amount, MAX(m.meeting_date) last_seen
+            FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+            WHERE ai.vendor IS NOT NULL AND {vw}
+            GROUP BY 1 ORDER BY total_amount IS NULL, total_amount DESC LIMIT 8""", vp).fetchall()
+        ctx['vendor_total'] = db.execute(f"SELECT COUNT(DISTINCT {vnorm}) FROM agenda_items ai WHERE ai.vendor IS NOT NULL AND {vw}",
+                                         vp).fetchone()[0]
+
+        # Departments (normalized names)
+        up = [w.upper() for w in words]
+        ctx['departments'] = [(d, n) for d, n in dept_options(db) if all(w in d.upper() for w in up)][:8]
 
     db.close()
-    return render_template('search.html', results=results, query=q, item_type=item_type,
-                           total=total, page=page, per_page=per_page,
-                           personnel=personnel, personnel_total=personnel_total)
+    return render_template('search.html', **ctx)
+
+
+def _contested_filters(db):
+    """Parse /contested filters into (where, params, filters). Default period is the current term."""
+    people = _council_people(db)
+    period = request.args.get("period", "term")
+    if not (period in ("term", "all") or re.fullmatch(r"\d{4}", period)):
+        period = "term"
+    councilor = request.args.get("councilor", "")
+    if councilor not in people:
+        # Older links passed a last name ("Wheeler"); map it to the full name when unambiguous
+        last = _NAME_FIXES.get(councilor, councilor)
+        match = [n for n in people if _last_name(n) == last]
+        councilor = match[0] if len(match) == 1 else ""
+    outcome = request.args.get("outcome", "")
+    if outcome not in ("approved", "denied", "tabled", "withdrawn", "confirmed", "accepted", "nominated"):
+        outcome = ""
+    where = ["COALESCE(ca.dissenting_votes,'') <> ''"]
+    params = []
+    if period == "term":
+        where.append("ca.meeting_date >= ?")
+        params.append(CURRENT_TERM_START)
+    elif period != "all":
+        where.append("substr(ca.meeting_date,1,4) = ?")
+        params.append(period)
+    if councilor:
+        p = people[councilor]
+        last = _last_name(councilor)
+        likes = [last] + [k for k, v in _NAME_FIXES.items() if v == last]
+        span = " OR ".join("(ca.meeting_date >= ? AND ca.meeting_date < ?)" for _ in p["terms"])
+        span_params = []
+        for t in p["terms"]:
+            span_params += [t["start_date"], t["end_date"] or "9999-12-31"]
+        # Recorded vote where available; otherwise the minutes' list of no votes (or "ALL")
+        where.append(f"""(EXISTS (SELECT 1 FROM councilor_vote_records v WHERE v.action_id = ca.id
+                                  AND v.vote = 'no' AND v.councilor_name = ?)
+                          OR (NOT EXISTS (SELECT 1 FROM councilor_vote_records v WHERE v.action_id = ca.id)
+                              AND ({span})
+                              AND ({' OR '.join('ca.dissenting_votes LIKE ?' for _ in likes)} OR ca.dissenting_votes = 'ALL')))""")
+        params += [councilor] + span_params + [f"%{n}%" for n in likes]
+    base_where, base_params = " AND ".join(where), list(params)
+    if outcome:
+        where.append(f"{OUTCOME_SQL} = ?")
+        params.append(outcome)
+    return (" AND ".join(where), params, base_where, base_params,
+            dict(period=period, councilor=councilor, outcome=outcome))
+
+
+_CONTESTED_SELECT = f"""
+    SELECT ca.id, ca.meeting_id, ca.meeting_date, ca.action_type, ca.item_number, ca.sub_item,
+           {OUTCOME_SQL} AS outcome, ca.description AS action_desc, ca.dissenting_votes,
+           ca.person_name, ca.position_title, ca.motion_by, ca.seconded_by,
+           ai.id AS item_id, ai.vendor, ai.amount, ai.department, ai.description AS item_desc
+    FROM council_actions ca
+    LEFT JOIN agenda_items ai ON ai.id = {ACTION_ITEM_SQL}"""
+
+
+def _contested_no_names(row, vmap):
+    """Councilors voting no: from the recorded vote where available, else the minutes text."""
+    votes = vmap.get(row["id"])
+    if votes:
+        return [v["last"] for v in votes if v["vote"] == "no"]
+    return normalize_dissent_names(row["dissenting_votes"])
 
 
 @app.route('/contested')
 def contested():
     db = get_db()
-    page = int(request.args.get('page', 1))
-    councilor = request.args.get('councilor', '')
-    outcome_filter = request.args.get('outcome', '')
     per_page = 50
-
-    where = "ca.dissenting_votes IS NOT NULL AND ca.dissenting_votes <> ''"
-    params = []
-    if outcome_filter:
-        where += " AND ca.outcome = ?"
-        params.append(outcome_filter)
-    # Reverse-lookup: if the normalized name has a known fix, also search the original
-    _REVERSE_FIXES = {v: k for k, v in _NAME_FIXES.items()}
-    if councilor:
-        original = _REVERSE_FIXES.get(councilor)
-        if original:
-            where += " AND (ca.dissenting_votes LIKE ? OR ca.dissenting_votes LIKE ?)"
-            params.extend([f'%{councilor}%', f'%{original}%'])
-        else:
-            where += " AND ca.dissenting_votes LIKE ?"
-            params.append(f'%{councilor}%')
-
-    # Join to FIRST agenda_item only (MIN(ai.id)) to avoid sub-item duplication
-    actions = db.execute(f"""
-        SELECT ca.*, m.meeting_date as mdate,
-               ai.vendor, ai.amount, ai.item_type, ai.id as item_id
-        FROM council_actions ca
-        JOIN meetings m ON m.id = ca.meeting_id
-        LEFT JOIN agenda_items ai ON ai.id = (
-            SELECT MIN(a2.id) FROM agenda_items a2
-            WHERE a2.meeting_id = ca.meeting_id AND a2.item_number = ca.item_number
-        )
-        WHERE {where}
-        ORDER BY m.meeting_date DESC
-        LIMIT ? OFFSET ?
-    """, params + [per_page, (page - 1) * per_page]).fetchall()
+    page = _int_arg("page")
+    where, params, base_where, base_params, f = _contested_filters(db)
 
     total = db.execute(f"SELECT COUNT(*) FROM council_actions ca WHERE {where}", params).fetchone()[0]
+    rows = db.execute(f"""{_CONTESTED_SELECT} WHERE {where}
+        ORDER BY ca.meeting_date DESC, CAST(ca.item_number AS INTEGER), ca.sub_item, ca.id
+        LIMIT ? OFFSET ?""", params + [per_page, (page - 1) * per_page]).fetchall()
+    vmap = vote_map(db, [r["id"] for r in rows])
+    names = {r["id"]: _contested_no_names(r, vmap) for r in rows}
 
-    # Get all councilor names who have dissented — normalized and deduplicated
-    dissenters = db.execute("""
-        SELECT DISTINCT dissenting_votes FROM council_actions
-        WHERE dissenting_votes IS NOT NULL AND dissenting_votes <> ''
-    """).fetchall()
-    all_names = set()
-    for row in dissenters:
-        for name in normalize_dissent_names(row['dissenting_votes']):
-            all_names.add(name)
-    all_names = sorted(all_names)
+    # Counts by outcome for the selected period and councilor (ignores the outcome filter)
+    oc = dict(db.execute(f"""SELECT {OUTCOME_SQL}, COUNT(*) FROM council_actions ca
+                             WHERE {base_where} GROUP BY 1""", base_params).fetchall())
+    lone = db.execute(f"""SELECT COUNT(*) FROM council_actions ca WHERE {base_where} AND ca.id IN (
+                              SELECT action_id FROM councilor_vote_records WHERE vote = 'no'
+                              GROUP BY action_id HAVING COUNT(*) = 1)""", base_params).fetchone()[0]
 
-    # Outcome counts for filter buttons
-    outcome_counts = db.execute("""
-        SELECT outcome, COUNT(*) as cnt FROM council_actions
-        WHERE dissenting_votes IS NOT NULL AND dissenting_votes <> ''
-        GROUP BY outcome
-    """).fetchall()
-    oc = {r['outcome']: r['cnt'] for r in outcome_counts}
-
+    def build_years():
+        return [r[0] for r in db.execute("""SELECT DISTINCT substr(meeting_date,1,4) FROM council_actions
+            WHERE COALESCE(dissenting_votes,'') <> '' ORDER BY 1 DESC""")]
+    years = _cached("contested_years", build_years)
+    people = _council_people(db)
+    current = sorted([p for p in people.values() if p["current"]], key=lambda p: p["district"])
+    former = sorted([p for p in people.values() if not p["current"] and p["last_end"] >= "2012-01-01"],
+                    key=lambda p: _last_name(p["name"]))
     db.close()
-    return render_template('contested.html', actions=actions, total=total,
-                           page=page, per_page=per_page, councilor=councilor,
-                           outcome_filter=outcome_filter,
-                           all_names=all_names,
-                           denied_count=oc.get('denied', 0),
-                           tabled_count=oc.get('tabled', 0),
-                           approved_count=oc.get('approved', 0))
+    pages = max(1, (total + per_page - 1) // per_page)
+    return render_template('contested.html', rows=rows, vote_map=vmap, names=names, total=total,
+                           page=page, pages=pages, oc=oc, lone=lone, years=years,
+                           current=current, former=former, term_start=CURRENT_TERM_START, **f)
+
+
+@app.route('/contested.csv')
+def contested_csv():
+    db = get_db()
+    where, params, _, _, f = _contested_filters(db)
+    rows = db.execute(f"{_CONTESTED_SELECT} WHERE {where} ORDER BY ca.meeting_date DESC, ca.id", params).fetchall()
+    vmap = vote_map(db, [r["id"] for r in rows])
+    db.close()
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["date", "type", "item", "vendor_or_person", "description", "amount", "outcome",
+                "councilors_voting_no", "url"])
+    for r in rows:
+        w.writerow([r["meeting_date"], r["action_type"], f'{r["item_number"] or ""}{r["sub_item"] or ""}',
+                    r["vendor"] or r["person_name"] or "",
+                    (r["item_desc"] or r["position_title"] or r["action_desc"] or "").strip(),
+                    r["amount"] if r["amount"] is not None else "", r["outcome"] or "",
+                    "; ".join(_contested_no_names(r, vmap)),
+                    f'https://executivecouncilnh.com/item/{r["item_id"]}' if r["item_id"]
+                    else f'https://executivecouncilnh.com/meeting/{r["meeting_id"]}'])
+    return Response(out.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename=split-votes-{f['period']}.csv"})
+
+
+_SALARY_RE = re.compile(r"(?:Grade\s+([A-Z]{1,2}),\s*Step\s*(\d+)\s*)?\(?Salary\)?\s*:\s*(Per Diem:\s*)?(\$[\d,]+(?:\.\d\d)?)", re.I)
+
+
+def _appointment_details(r):
+    """Pull effective date, predecessor, term end and salary out of the minutes text."""
+    text = " ".join(x for x in (r["effective_date"], r["salary"]) if x)
+    d = {"effective": None, "succeeding": None, "reappointment": False, "term": r["term_end"], "salary": None, "grade": None}
+    if text:
+        m = re.match(r"\s*(.+?)(?=\s+(?:Succeeding|Reappointment|Term:|Grade|Salary|Vacancy|New position)\b|$)", text)
+        if m:
+            d["effective"] = m.group(1).strip().rstrip(",")
+        m = re.search(r"Succeeding:\s*(.+?)(?=\s+Term:|\s+Grade|\s+\(?Salary|$)", text)
+        if m:
+            d["succeeding"] = m.group(1).strip()
+        d["reappointment"] = "Reappointment" in text
+        m = re.search(r"Term:\s*([A-Z][a-z]+\.? \d{1,2}, \d{4})", text)
+        if m:
+            d["term"] = m.group(1)
+        m = _SALARY_RE.search(text)
+        if m:
+            d["salary"] = m.group(4) + (" per diem" if m.group(3) else "")
+            if m.group(1):
+                d["grade"] = f"Grade {m.group(1)}, step {m.group(2)}"
+    title = r["position_title"] or ""
+    m = re.match(r"(.*?)\s*\(([^()]*)\)\s*$", title)
+    d["body"], d["seat"] = (m.group(1), m.group(2)) if m else (title, None)
+    return d
 
 
 @app.route('/nominations')
 def nominations():
     db = get_db()
-    page = int(request.args.get('page', 1))
-    action_type = request.args.get('type', '')
-    search_q = request.args.get('q', '')
     per_page = 50
+    page = _int_arg("page")
+    action_type = request.args.get("type", "")
+    if action_type not in ("nomination", "confirmation", "resignation"):
+        action_type = ""
+    year = request.args.get("year", "")
+    year = year if re.fullmatch(r"\d{4}", year) else ""
+    q = request.args.get("q", "").strip()[:100]
+    split = request.args.get("split", "") == "1"
 
-    where = "ca.action_type IN ('confirmation', 'nomination', 'resignation')"
-    params = []
-    if action_type:
-        where = "ca.action_type = ?"
-        params.append(action_type)
-    if search_q:
-        where += " AND (ca.person_name LIKE ? OR ca.position_title LIKE ?)"
-        params.extend([f'%{search_q}%', f'%{search_q}%'])
-
-    actions = db.execute(f"""
-        SELECT ca.*, m.meeting_date as mdate,
-               (SELECT MIN(a2.id) FROM agenda_items a2
-                WHERE a2.meeting_id = ca.meeting_id AND a2.item_number = ca.item_number) as item_id
-        FROM council_actions ca
-        JOIN meetings m ON m.id = ca.meeting_id
-        WHERE {where}
-        ORDER BY m.meeting_date DESC
-        LIMIT ? OFFSET ?
-    """, params + [per_page, (page - 1) * per_page]).fetchall()
+    where = ["ca.action_type = ?"] if action_type else ["ca.action_type IN ('nomination','confirmation')"]
+    params = [action_type] if action_type else []
+    if year:
+        where.append("substr(ca.meeting_date,1,4) = ?")
+        params.append(year)
+    if q:
+        where.append("(ca.person_name LIKE ? OR ca.position_title LIKE ? OR ca.person_city LIKE ?)")
+        params += [f"%{q}%"] * 3
+    if split:
+        where.append("COALESCE(ca.dissenting_votes,'') <> ''")
+    where = " AND ".join(where)
 
     total = db.execute(f"SELECT COUNT(*) FROM council_actions ca WHERE {where}", params).fetchone()[0]
+    rows = db.execute(f"""SELECT ca.* FROM council_actions ca WHERE {where}
+                          ORDER BY ca.meeting_date DESC, ca.id LIMIT ? OFFSET ?""",
+                      params + [per_page, (page - 1) * per_page]).fetchall()
+    rows = [dict(r, d=_appointment_details(r), dissent=normalize_dissent_names(r["dissenting_votes"])) for r in rows]
 
-    counts = db.execute("""
-        SELECT action_type, COUNT(*) as cnt FROM council_actions
-        WHERE action_type IN ('confirmation', 'nomination', 'resignation')
-        GROUP BY action_type
-    """).fetchall()
+    # For each nomination on this page: the matching confirmation, if one is recorded later
+    noms = [r for r in rows if r["action_type"] == "nomination"]
+    if noms:
+        ph = ",".join("?" * len(noms))
+        confs = db.execute(f"""SELECT id, meeting_id, meeting_date, person_name, position_title, dissenting_votes
+                               FROM council_actions WHERE action_type = 'confirmation'
+                               AND person_name IN ({ph}) ORDER BY meeting_date""",
+                           [r["person_name"] for r in noms]).fetchall()
+        for r in noms:
+            r["confirmed"] = next((c for c in confs if c["person_name"] == r["person_name"]
+                                   and c["meeting_date"] > r["meeting_date"]
+                                   and (c["position_title"] == r["position_title"]
+                                        or (datetime.strptime(c["meeting_date"], "%Y-%m-%d") -
+                                            datetime.strptime(r["meeting_date"], "%Y-%m-%d")).days <= 120)), None)
 
+    def build_meta():
+        counts = dict(db.execute("""SELECT action_type, COUNT(*) FROM council_actions
+            WHERE action_type IN ('nomination','confirmation','resignation') GROUP BY 1""").fetchall())
+        split_n = db.execute("""SELECT COUNT(*) FROM council_actions WHERE action_type = 'confirmation'
+            AND COALESCE(dissenting_votes,'') <> ''""").fetchone()[0]
+        years = [r[0] for r in db.execute("""SELECT DISTINCT substr(meeting_date,1,4) FROM council_actions
+            WHERE action_type IN ('nomination','confirmation','resignation') ORDER BY 1 DESC""")]
+        return dict(counts=counts, split_n=split_n, years=years)
+    meta = _cached("nominations_meta", build_meta)
     db.close()
-    return render_template('nominations.html', actions=actions, total=total,
-                           page=page, per_page=per_page, action_type=action_type,
-                           search_q=search_q,
-                           counts={r['action_type']: r['cnt'] for r in counts})
+    pages = max(1, (total + per_page - 1) // per_page)
+    return render_template('nominations.html', rows=rows, total=total, page=page, pages=pages,
+                           action_type=action_type, year=year, q=q, split=split, **meta)
 
 
 # ─── API + EXPORT ───
@@ -1224,6 +1977,23 @@ def login_required(f):
             return redirect(url_for('login', next=request.url))
         return f(*args, **kwargs)
     return wrapper
+
+
+def _asset_version():
+    import hashlib
+    try:
+        with open(os.path.join(os.path.dirname(__file__), 'static', 'site.css'), 'rb') as f:
+            return hashlib.md5(f.read()).hexdigest()[:8]
+    except OSError:
+        return '1'
+
+
+ASSET_V = _asset_version()
+
+
+@app.context_processor
+def inject_asset_version():
+    return {'asset_v': ASSET_V}
 
 
 @app.context_processor
@@ -1494,6 +2264,118 @@ def unsubscribe(token):
 #   /feed.xml?tabled=1                 — only tabled items
 # All params combine: /feed.xml?type=contract&min_amount=1000000&from=2025-06-01
 
+def item_feed_filters(args, default_limit=100, max_limit=500):
+    """Shared filters for /feed.xml and /api/items. Returns (where_sql, params, limit, meta)."""
+    request_args = args
+    where = ["1=1"]
+    params = []
+
+    item_type = request_args.get('type', '').strip()
+    if item_type:
+        where.append("ai.item_type = ?")
+        params.append(item_type)
+
+    department = request_args.get('department', '').strip()
+    if department:
+        where.append("ai.department LIKE ?")
+        params.append(f"%{department}%")
+
+    vendor = request_args.get('vendor', '').strip()
+    if vendor:
+        where.append("ai.vendor LIKE ?")
+        params.append(f"%{vendor}%")
+
+    min_amount = request_args.get('min_amount', '').strip()
+    if min_amount and min_amount.isdigit():
+        where.append("ai.amount >= ?")
+        params.append(int(min_amount))
+
+    max_amount = request_args.get('max_amount', '').strip()
+    if max_amount and max_amount.isdigit():
+        where.append("ai.amount <= ?")
+        params.append(int(max_amount))
+
+    meeting_id = request_args.get('meeting', '').strip()
+    if meeting_id and meeting_id.isdigit():
+        where.append("ai.meeting_id = ?")
+        params.append(int(meeting_id))
+
+    q = request_args.get('q', '').strip()
+    if q:
+        where.append("ai.description LIKE ?")
+        params.append(f"%{q}%")
+
+    year = request_args.get('year', '').strip()
+    if year and year.isdigit():
+        where.append("m.meeting_date LIKE ?")
+        params.append(f"{year}%")
+
+    # Date range: from=YYYY-MM-DD, to=YYYY-MM-DD
+    date_from = request_args.get('from', '').strip()
+    if date_from and len(date_from) >= 4:
+        where.append("m.meeting_date >= ?")
+        params.append(date_from)
+    date_to = request_args.get('to', '').strip()
+    if date_to and len(date_to) >= 4:
+        where.append("m.meeting_date <= ?")
+        params.append(date_to)
+
+    if request_args.get('consent') == '1':
+        where.append("ai.is_consent_calendar = 1")
+    if request_args.get('late') == '1':
+        where.append("ai.is_late_item = 1")
+    if request_args.get('tabled') == '1':
+        where.append("ai.is_tabled = 1")
+
+    limit = min(int(request_args.get('limit')), max_limit) if request_args.get('limit', '').isdigit() else default_limit
+
+    meta = dict(item_type=item_type, department=department, vendor=vendor, min_amount=min_amount,
+                year=year, q=q, date_from=date_from, date_to=date_to)
+    return " AND ".join(where), params, limit, meta
+
+
+@app.route('/api/items')
+def api_items():
+    """JSON version of /feed.xml: same filters, up to 1,000 items, with recorded vote when there is one."""
+    db = get_db()
+    where_sql, params, limit, _ = item_feed_filters(request.args, default_limit=100, max_limit=1000)
+    rows = db.execute(f"""
+        SELECT ai.id, m.meeting_date, ai.meeting_id, ai.item_number, ai.sub_item, ai.department, ai.vendor,
+               ai.vendor_city, ai.vendor_state, ai.amount, ai.item_type, ai.funding_source,
+               ai.is_consent_calendar, ai.is_late_item, ai.is_tabled, ai.description,
+               ca.outcome, ca.dissenting_votes
+        FROM agenda_items ai JOIN meetings m ON m.id = ai.meeting_id
+        LEFT JOIN council_actions ca ON ca.meeting_id = ai.meeting_id AND ca.item_number = ai.item_number
+             AND COALESCE(ca.sub_item,'') = COALESCE(ai.sub_item,'') AND ca.action_type = 'vote'
+        WHERE {where_sql}
+        GROUP BY ai.id
+        ORDER BY m.meeting_date DESC, CAST(ai.item_number AS INTEGER), ai.sub_item
+        LIMIT ?""", params + [limit]).fetchall()
+    db.close()
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["url"] = f"{SITE_URL}/item/{r['id']}"
+        d["department"] = dept_filter(r["department"])
+        d["voted_no"] = normalize_dissent_names(r["dissenting_votes"]) if r["dissenting_votes"] else []
+        d.pop("dissenting_votes")
+        items.append(d)
+    resp = jsonify({"count": len(items), "limit": limit, "filters": {k: v for k, v in request.args.items()},
+                    "items": items})
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
+@app.route('/data')
+def data_page():
+    db = get_db()
+    depts = [r[0] for r in db.execute("""SELECT department FROM agenda_items WHERE department IS NOT NULL
+                                         GROUP BY department HAVING COUNT(*) >= 50 ORDER BY department""")]
+    years = [r[0] for r in db.execute("SELECT DISTINCT SUBSTR(meeting_date,1,4) FROM meetings ORDER BY 1 DESC")]
+    db.close()
+    return render_template('data.html', depts=depts, years=years)
+
+
 @app.route('/feed.xml')
 @app.route('/rss')
 def rss_feed():
@@ -1502,70 +2384,9 @@ def rss_feed():
 
     db = get_db()
 
-    # Build query from params
-    where = ["1=1"]
-    params = []
-
-    item_type = request.args.get('type', '').strip()
-    if item_type:
-        where.append("ai.item_type = ?")
-        params.append(item_type)
-
-    department = request.args.get('department', '').strip()
-    if department:
-        where.append("ai.department LIKE ?")
-        params.append(f"%{department}%")
-
-    vendor = request.args.get('vendor', '').strip()
-    if vendor:
-        where.append("ai.vendor LIKE ?")
-        params.append(f"%{vendor}%")
-
-    min_amount = request.args.get('min_amount', '').strip()
-    if min_amount and min_amount.isdigit():
-        where.append("ai.amount >= ?")
-        params.append(int(min_amount))
-
-    max_amount = request.args.get('max_amount', '').strip()
-    if max_amount and max_amount.isdigit():
-        where.append("ai.amount <= ?")
-        params.append(int(max_amount))
-
-    meeting_id = request.args.get('meeting', '').strip()
-    if meeting_id and meeting_id.isdigit():
-        where.append("ai.meeting_id = ?")
-        params.append(int(meeting_id))
-
-    q = request.args.get('q', '').strip()
-    if q:
-        where.append("ai.description LIKE ?")
-        params.append(f"%{q}%")
-
-    year = request.args.get('year', '').strip()
-    if year and year.isdigit():
-        where.append("m.meeting_date LIKE ?")
-        params.append(f"{year}%")
-
-    # Date range: from=YYYY-MM-DD, to=YYYY-MM-DD
-    date_from = request.args.get('from', '').strip()
-    if date_from and len(date_from) >= 4:
-        where.append("m.meeting_date >= ?")
-        params.append(date_from)
-    date_to = request.args.get('to', '').strip()
-    if date_to and len(date_to) >= 4:
-        where.append("m.meeting_date <= ?")
-        params.append(date_to)
-
-    if request.args.get('consent') == '1':
-        where.append("ai.is_consent_calendar = 1")
-    if request.args.get('late') == '1':
-        where.append("ai.is_late_item = 1")
-    if request.args.get('tabled') == '1':
-        where.append("ai.is_tabled = 1")
-
-    limit = min(int(request.args.get('limit', '100')), 500) if request.args.get('limit', '').isdigit() else 100
-
-    where_sql = " AND ".join(where)
+    where_sql, params, limit, _f = item_feed_filters(request.args)
+    item_type, department, vendor, min_amount = _f['item_type'], _f['department'], _f['vendor'], _f['min_amount']
+    year, q, date_from, date_to = _f['year'], _f['q'], _f['date_from'], _f['date_to']
 
     rows = db.execute(f"""
         SELECT ai.id, ai.item_number, ai.sub_item, ai.description, ai.amount,

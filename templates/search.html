@@ -1,142 +1,171 @@
 {% extends "base.html" %}
-{% block title %}{% if query %}{{ query }} — {% endif %}Search — NH Executive Council{% endblock %}
+{% import "_macros.html" as ui %}
+{% block title %}{% if query %}{{ query }}: search{% else %}Search{% endif %} &middot; Granite State G&amp;C Tracker{% endblock %}
+{% block description %}Search every New Hampshire Governor and Executive Council agenda item, vendor, department and appointment since 2012.{% endblock %}
+
+{% block hero %}
+{% call ui.phead("Search" if not query else "Results for “" ~ query ~ "”", crumbs=[("Home","/"),("Search",None)]) %}
+  <form class="hero-search" action="/search" method="get" role="search" style="margin-top:18px">
+    <label class="sr-only" for="sq">Search</label>
+    <input id="sq" type="search" name="q" value="{{ query }}" placeholder="A vendor, department, town or person" {{ 'autofocus' if not query }}>
+    {% if item_type %}<input type="hidden" name="type" value="{{ item_type }}">{% endif %}
+    <button type="submit">Search</button>
+  </form>
+  {% if query and query|length >= 2 %}
+  <div class="phead-stats">
+    <div class="phead-stat"><b>{{ "{:,}".format(total) }}</b><span>Agenda items</span></div>
+    {% if page == 1 %}
+    <div class="phead-stat"><b>{{ "{:,}".format(vendor_total) }}</b><span>Vendors</span></div>
+    <div class="phead-stat"><b>{{ departments|length }}</b><span>Departments</span></div>
+    <div class="phead-stat"><b>{{ "{:,}".format(personnel_total + councilors|length) }}</b><span>People</span></div>
+    {% endif %}
+  </div>
+  {% endif %}
+{% endcall %}
+{% endblock %}
+
+{% macro suggestions() -%}
+<p class="small muted" style="margin:14px 0 0">Try
+  <a href="/search?q=sole+source">sole source</a>,
+  <a href="/search?q=gordon+darby">gordon darby</a>,
+  <a href="/search?q=Dartmouth">Dartmouth</a>,
+  <a href="/search?q=Sununu+Youth+Services">Sununu Youth Services</a>,
+  <a href="/search?q=retroactive">retroactive</a> or
+  <a href="/search?q=Manchester+shelter">Manchester shelter</a>.
+  Every word must appear somewhere in the item, in any order. Or <a href="/items">browse and filter all items</a>.</p>
+{%- endmacro %}
 
 {% block content %}
+<div class="wrap page stack">
 
-<div class="mb-6">
-    <h1 class="text-2xl font-extrabold text-slate-900 tracking-tight">Search</h1>
-</div>
-
-<!-- Search form -->
-<form action="/search" method="get" class="mb-8">
-    <div class="flex items-center gap-2 max-w-2xl flex-wrap sm:flex-nowrap">
-        <div class="relative flex-1 w-full">
-            <svg class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-            <input type="text" name="q" value="{{ query }}" placeholder="Search items, vendors, departments, nominees..."
-                   class="form-input w-full pl-9" autofocus>
-        </div>
-        <select name="type" class="form-select" style="min-width:130px;">
-            <option value="">All Types</option>
-            {% for t in ['contract', 'grant', 'amendment', 'lease', 'acceptance', 'informational'] %}
-            <option value="{{ t }}" {% if item_type == t %}selected{% endif %}>{{ t|capitalize }}</option>
-            {% endfor %}
-        </select>
-        <button type="submit" class="btn btn-primary">Search</button>
+{% if not query or query|length < 2 %}
+  <section class="panel accent-gold">
+    <div class="panel-head"><h2>What you can search</h2></div>
+    <div class="panel-body">
+      <p style="margin:0">Agenda item text, vendor names, departments, and the names and positions of people nominated, confirmed or resigning.{% if query %} Type at least two characters.{% endif %}</p>
+      {{ suggestions() }}
     </div>
-</form>
+  </section>
 
-{% if query and query|length < 3 %}
-<div class="empty-state">
-    <p class="text-slate-500">Please enter at least 3 characters to search.</p>
-</div>
-{% elif query %}
-<p class="text-sm text-slate-400 mb-4">
-    {{ "{:,}".format(total) }} results for "<strong class="text-slate-600">{{ query }}</strong>"{% if item_type %} ({{ item_type }}){% endif %}
-</p>
-
-{% if results %}
-<div class="card">
-    <div class="divide-y divide-slate-100">
-        {% for r in results %}
-        <a href="/item/{{ r.id }}" class="block px-5 py-4 hover:bg-blue-50 no-underline transition-colors">
-            <div class="flex items-start gap-4">
-                <!-- Date + item# -->
-                <div class="flex-shrink-0 text-center" style="min-width:60px;">
-                    <div class="font-mono text-sm font-semibold text-blue-600">{{ r.meeting_date|compact_date }}</div>
-                    <div class="font-mono text-xs text-slate-400">#{{ r.item_number or '?' }}</div>
-                </div>
-
-                <!-- Content -->
-                <div class="flex-1 min-w-0">
-                    <div class="flex items-center gap-2 flex-wrap">
-                        {% if r.department %}
-                        <span class="text-[10px] font-bold text-blue-600 uppercase tracking-wide">{{ r.department|norm_dept }}</span>
-                        {% endif %}
-                        {% if r.item_type and r.item_type != 'other' %}
-                        <span class="badge badge-type">{{ r.item_type }}</span>
-                        {% endif %}
-                    </div>
-                    <div class="text-[13px] text-slate-700 leading-snug mt-1 line-clamp-2">{{ r.description[:300] if r.description else '' }}</div>
-                    {% if r.vendor %}
-                    <div class="text-xs text-slate-400 mt-1">Vendor: <span class="text-blue-600 font-semibold">{{ r.vendor }}</span></div>
-                    {% endif %}
-                </div>
-
-                <!-- Amount -->
-                {% if r.amount %}
-                <div class="font-mono text-sm font-bold text-slate-900 flex-shrink-0">{{ r.amount|currency }}</div>
-                {% endif %}
-            </div>
-        </a>
-        {% endfor %}
-    </div>
-</div>
-
-{% if total > per_page %}
-<div class="pagination">
-    {% if page > 1 %}
-    <a href="?q={{ query }}&type={{ item_type }}&page={{ page - 1 }}" class="page-btn">&larr; Previous</a>
-    {% endif %}
-    <span class="page-info">Page {{ page }} of {{ (total / per_page)|round(0, 'ceil')|int }}</span>
-    {% if page * per_page < total %}
-    <a href="?q={{ query }}&type={{ item_type }}&page={{ page + 1 }}" class="page-btn">Next &rarr;</a>
-    {% endif %}
-</div>
-{% endif %}
+{% elif not total and not vendors and not departments and not personnel and not councilors %}
+  <div class="empty" style="text-align:left;padding:28px 24px">
+    <b style="color:var(--ink)">Nothing matches &ldquo;{{ query }}&rdquo;{% if item_type %} among {{ item_type }} items{% endif %}.</b>
+    <p class="small" style="margin:8px 0 0">Check the spelling, drop a word, or search for part of a name (&ldquo;Hitchcock&rdquo; rather than &ldquo;Mary Hitchcock Memorial Hospital Inc&rdquo;).{% if item_type %} <a href="/search?q={{ query|urlencode }}">Search all item types</a>.{% endif %}</p>
+    {{ suggestions() }}
+  </div>
 
 {% else %}
-{% if not personnel %}
-<div class="empty-state">
-    <svg class="w-12 h-12 mx-auto mb-3 text-slate-300" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-    <p class="text-slate-500">No results found for "{{ query }}"</p>
-    <p class="text-sm text-slate-400 mt-1">Try a different search term or remove the type filter.</p>
-</div>
-{% endif %}
-{% endif %}
 
-{% if personnel %}
-<div class="card mt-8">
-    <div class="card-header">
-        <span class="card-title">Personnel Actions ({{ "{:,}".format(personnel_total) }})</span>
-        <a href="/nominations" class="card-link">All personnel &rarr;</a>
-    </div>
-    <div class="divide-y divide-slate-100">
-        {% for p in personnel %}
-        <a href="{% if p.item_id %}/item/{{ p.item_id }}{% else %}/meeting/{{ p.meeting_id }}{% endif %}" class="block px-5 py-3 hover:bg-blue-50 no-underline transition-colors">
-            <div class="flex items-start gap-4">
-                <div class="flex-shrink-0 text-center" style="min-width:60px;">
-                    <div class="font-mono text-sm font-semibold text-blue-600">{{ p.mdate|compact_date }}</div>
-                </div>
-                <div class="flex-1 min-w-0">
-                    <div class="flex items-center gap-2 flex-wrap">
-                        <span class="badge
-                            {% if p.action_type == 'confirmation' %}badge-confirmed
-                            {% elif p.action_type == 'nomination' %}badge-nomination
-                            {% elif p.action_type == 'resignation' %}badge-resignation
-                            {% else %}badge-withdrawn{% endif %}">
-                            {{ p.action_type }}
-                        </span>
-                        {% if p.person_name %}
-                        <span class="text-sm font-semibold text-slate-900">{{ p.person_name }}</span>
-                        {% endif %}
-                        {% if p.person_city %}
-                        <span class="text-xs text-slate-400">{{ p.person_city }}</span>
-                        {% endif %}
-                    </div>
-                    {% if p.position_title %}
-                    <div class="text-[13px] text-slate-600 mt-1">{{ p.position_title }}</div>
-                    {% endif %}
-                </div>
-                {% if p.outcome %}
-                <span class="badge badge-{{ p.outcome }} flex-shrink-0">{{ p.outcome }}</span>
-                {% endif %}
-            </div>
+  {% if page == 1 and (councilors or personnel or vendors or departments) %}
+  {% set ngroups = [vendors, departments, councilors or personnel]|select|list|length %}
+  <div class="{{ 'grid-2' if ngroups > 1 else 'one-group' }}">
+    {% if vendors %}
+    <section class="panel accent-gold">
+      <div class="panel-head"><h2>Vendors ({{ "{:,}".format(vendor_total) }})</h2>{% if vendor_total > vendors|length %}<a class="more" href="/vendors?q={{ query|urlencode }}">All &rarr;</a>{% endif %}</div>
+      <div class="list">
+        {% for v in vendors %}
+        <a class="list-row" href="/vendor/{{ v.vendor|urlencode }}">
+          <span style="min-width:0"><span class="t">{{ v.vendor|hl(query) }}</span><span class="s"> &middot; {{ v.item_count }} item{{ '' if v.item_count == 1 else 's' }}, last {{ v.last_seen[:4] }}</span></span>
+          <span class="num small nowrap">{{ v.total_amount|currency if v.total_amount else '' }}</span>
         </a>
         {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
+    {% if departments %}
+    <section class="panel">
+      <div class="panel-head"><h2>Departments ({{ departments|length }})</h2></div>
+      <div class="list">
+        {% for d, n in departments %}
+        <a class="list-row" href="/department/{{ d|urlencode }}">
+          <span class="t">{{ (d|dept)|hl(query) }}</span>
+          <span class="s num nowrap">{{ "{:,}".format(n) }} items</span>
+        </a>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
+    {% if councilors or personnel %}
+    <section class="panel">
+      <div class="panel-head"><h2>People ({{ "{:,}".format(personnel_total + councilors|length) }})</h2>{% if personnel_total > personnel|length %}<a class="more" href="/nominations?q={{ query|urlencode }}">Appointments &rarr;</a>{% endif %}</div>
+      <div class="list">
+        {% for c in councilors %}
+        <a class="list-row" href="/councilor/{{ c.id }}">
+          <span class="row" style="gap:10px;flex-wrap:nowrap">{{ ui.party(c.party) }}<span><span class="t">{{ c.name|hl(query) }}</span><span class="s"> &middot; Councilor, District {{ c.district }}, {{ (c.start_date or '')[:4] }}&ndash;{{ (c.end_date or '')[:4] or 'now' }}</span></span></span>
+        </a>
+        {% endfor %}
+        {% for p in personnel %}
+        <a class="list-row" href="{{ '/item/%s'|format(p.item_id) if p.item_id else '/meeting/%s'|format(p.meeting_id) }}">
+          <span style="min-width:0">
+            <span class="t">{{ (p.person_name or 'Unnamed')|hl(query) }}</span>{% if p.person_city %}<span class="s">, {{ p.person_city }}</span>{% endif %}
+            <span class="s" style="display:block">{{ p.action_type|capitalize }}{% if p.position_title %}: {{ p.position_title|hl(query) }}{% endif %}</span>
+          </span>
+          <span class="s nowrap">{{ p.mdate|short_date }}</span>
+        </a>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <section>
+    <div class="section-title">
+      <h2>Agenda items ({{ "{:,}".format(total) }})</h2>
+      {% if total %}<a href="/items?q={{ query|urlencode }}{{ '&type=' ~ item_type if item_type }}">Filter and sort these &rarr;</a>{% endif %}
     </div>
+    {% if types|length > 1 %}
+    <nav class="typebar small" aria-label="Item type">
+      <a href="/search?q={{ query|urlencode }}" class="{{ 'on' if not item_type }}">All <span class="num">{{ "{:,}".format(types|sum(attribute='n')) }}</span></a>
+      {% for t in types[:9] %}<a href="/search?q={{ query|urlencode }}&amp;type={{ t.t|urlencode }}" class="{{ 'on' if item_type == t.t }}">{{ t.t|replace('_',' ')|capitalize }} <span class="num">{{ "{:,}".format(t.n) }}</span></a>{% endfor %}
+    </nav>
+    {% endif %}
+    {% if results %}
+    <div class="tbl-wrap" style="margin-top:12px">
+      <table class="tbl">
+        <thead><tr><th>Date</th><th>Item</th><th class="num">Amount</th><th class="hide-sm">Outcome</th></tr></thead>
+        <tbody>
+        {% for r in results %}
+          <tr class="{{ 'flag' if r.dissenting_votes }}">
+            <td class="nowrap small"><a href="/meeting/{{ r.meeting_id }}"><span class="hide-sm">{{ r.meeting_date|short_date }}</span><span class="show-sm">{{ r.meeting_date|compact_date }}</span></a><div class="tiny faint">#{{ r.item_number }}{{ r.sub_item or '' }}</div></td>
+            <td class="desc">
+              <a href="/item/{{ r.id }}" style="font-weight:600">{{ (r.vendor or r.description|item_title(120))|hl(query) }}</a>
+              <div class="small" style="margin-top:3px"><span class="clamp-3">{{ r.description|hl(query, 300) }}</span></div>
+              <div class="tiny muted" style="margin-top:4px">{{ (r.department|dept)|hl(query) }}{% if r.item_type and r.item_type != 'other' %} <span class="tag tag-type">{{ r.item_type|replace('_',' ') }}</span>{% endif %}{{ ui.flags(r, r.late_ok) }}{% if r.dissenting_votes %} <span class="tag tag-contested">Split</span>{% endif %}</div>
+            </td>
+            <td class="num">{{ r.amount|currency if r.amount else '' }}</td>
+            <td class="hide-sm">{{ ui.tag(r.outcome) }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {{ ui.pager(page, pages, total, 'items') }}
+    {% else %}
+    <div class="empty" style="margin-top:12px">No agenda items match &ldquo;{{ query }}&rdquo;{% if item_type %} among {{ item_type }} items. <a href="/search?q={{ query|urlencode }}">Search all types</a>{% endif %}.</div>
+    {% endif %}
+  </section>
+
+{% endif %}
+
 </div>
-{% endif %}
+{% endblock %}
 
-{% endif %}
-
+{% block head %}
+<style>
+  .phead .hero-search { max-width: 720px; }
+  .typebar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .typebar a { padding: 6px 10px; border: 1px solid var(--rule-2); color: var(--ink); font-weight: 600; }
+  .typebar a:hover { border-color: var(--ink); text-decoration: none; }
+  .typebar a.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .typebar .num { font-weight: 400; opacity: .75; margin-left: 4px; }
+  .one-group { max-width: 760px; }
+  .show-sm { display: none; }
+  @media (max-width: 720px) {
+    span.show-sm { display: inline; }
+    .tbl td, .tbl th { padding-left: 10px; padding-right: 10px; }
+  }
+</style>
 {% endblock %}
