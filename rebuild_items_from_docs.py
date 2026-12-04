@@ -215,6 +215,22 @@ def carryovers(conn, since):
     return out
 
 
+def is_relisting(conn, meeting_id, n, sub, text):
+    """True if `text` is an earlier meeting's same-numbered item (a tabled item listed or decided
+    again): such an item must not be added at this meeting."""
+    text = TABLED_PREFIX.sub("", re.sub(r"\s+", " ", text or ""))
+    if len(words(text)) < 8:
+        return False
+    for (edesc,) in conn.execute("""SELECT b.description FROM agenda_items b JOIN meetings mb ON mb.id = b.meeting_id
+                                    JOIN meetings m ON m.id = ?
+                                    WHERE mb.meeting_date < m.meeting_date AND mb.meeting_date >= date(m.meeting_date, '-400 days')
+                                      AND ltrim(b.item_number,'0') = ltrim(?,'0') AND COALESCE(b.sub_item,'') = ?""",
+                                 (meeting_id, n, sub or "")).fetchall():
+        if same_item_score(text, TABLED_PREFIX.sub("", edesc or "")) >= 0.85:
+            return True
+    return False
+
+
 def drop_carryovers(conn, since, dry=False):
     conn.execute("CREATE TABLE IF NOT EXISTS item_redirects (old_id INTEGER PRIMARY KEY, new_id INTEGER, reason TEXT)")
     found = carryovers(conn, since)
@@ -320,6 +336,8 @@ def apply(conn, since, dry=False):
             if not desc:
                 notext += 1
                 continue
+            if is_relisting(conn, mid, n, sub, desc):
+                continue  # an earlier meeting's tabled item, decided or listed again here
             amount, amount_text = S.extract_amount(desc)
             vendor, vcity, vstate = S.extract_vendor(desc)
             start, end = S.extract_dates(desc)
@@ -370,6 +388,8 @@ def apply(conn, since, dry=False):
             continue
         if any(same_item_score(text, e[3]) >= 0.9 for e in existing):
             continue  # already on the agenda under another number (agenda 4F = minutes 4G)
+        if is_relisting(conn, mid, n, sub, text):
+            continue  # an earlier meeting's tabled item, decided again here
         amount, amount_text = S.extract_amount(text)
         vendor, vcity, vstate = S.extract_vendor(text)
         start, end = S.extract_dates(text)
@@ -406,6 +426,7 @@ def main():
     if "--apply" in args or "--recent" in args:
         drop_carryovers(conn, since, dry="--dry-run" in args)
         apply(conn, since, dry="--dry-run" in args)
+        drop_carryovers(conn, since, dry="--dry-run" in args)  # items added above can complete a chain
     conn.close()
 
 
