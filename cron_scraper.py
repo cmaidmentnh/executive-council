@@ -439,6 +439,23 @@ def download_and_upload_pdfs(meeting_id, meeting_date, meeting_url, conn):
         log.error(f"R2 upload failed for {meeting_date}: {e}")
 
 
+def alert_chris(problem):
+    """Email Chris when the scraper can't reach SoS, so a block never goes unnoticed for weeks again."""
+    log.error(problem)
+    try:
+        import boto3
+        hint = ("SOS_PROXY is set, so the tunnel from Chris's Mac (launchd com.maidment.sos-tunnel) "
+                "is probably down or the Mac is asleep." if os.environ.get("SOS_PROXY") else
+                "SoS blocks this server's IP; set SOS_PROXY.")
+        boto3.client("ses", region_name="us-east-1").send_email(
+            Source="Granite State G&C Tracker <alerts@executivecouncilnh.com>",
+            Destination={"ToAddresses": ["chris@maidmentnh.com"]},
+            Message={"Subject": {"Data": "G&C Tracker scraper failed"},
+                     "Body": {"Text": {"Data": f"{problem}\n\n{hint}\n\nLog: /opt/executive-council/cron_scraper.log"}}})
+    except Exception as e:
+        log.error(f"Alert email failed: {e}")
+
+
 def update_minutes_and_votes():
     """Download Minutes for recent meetings that lack them, parse, and rebuild vote records."""
     import subprocess
@@ -484,7 +501,11 @@ def main():
 
         try:
             # Fetch recent meetings from API
-            recent = fetch_recent_meetings(page)
+            try:
+                recent = fetch_recent_meetings(page)
+            except Exception as e:
+                alert_chris(f"G&C Tracker could not reach SoS: {e}")
+                raise
 
             # Find meetings not yet in DB
             new_meetings = find_new_meetings(recent, conn)
