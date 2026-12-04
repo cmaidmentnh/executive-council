@@ -2528,6 +2528,7 @@ def meeting_vote_records(db, meeting_id, only_voted=False, num=None, sub=None, d
             "votes": rows_v, "voted_no": [r["name"] for r in rows_v if r["vote"] == "no"],
             "abstained": [r["name"] for r in rows_v if r["vote"] == "abstain"],
             "votes_updated_at": m["votes_updated_at"], "decided_on": a["meeting_date"], "source": "minutes_only",
+            "item_text_from": "minutes",
         })
     return out
 

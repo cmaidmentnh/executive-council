@@ -159,16 +159,25 @@ TABLED_PREFIX = re.compile(r"^(?:\[Removed from consent\]\s*)?TABLED\s*[-\u2013\
 NUM_RE = re.compile(r"\$?\d[\d,]*(?:\.\d+)?")
 
 
+HISTORY_RE = re.compile(r"\s+(?:On [A-Z][a-z]+ \d{1,2},? \d{4}:|Download\b|For additional publicly-available)")
+
+
+def item_text(t):
+    """The item's own wording, without the tabling history and links a later listing appends."""
+    return HISTORY_RE.split(TABLED_PREFIX.sub("", re.sub(r"\s+", " ", t or "")), 1)[0]
+
+
 def same_item_score(a, b):
     """0..1; high only when two descriptions are the same item: word overlap (Jaccard) and identical
     dollar amounts and numbers (dates, item numbers)."""
+    a, b = item_text(a), item_text(b)
     na = {x.strip(",.$") for x in NUM_RE.findall(a or "")}
     nb = {x.strip(",.$") for x in NUM_RE.findall(b or "")}
     if na != nb:
         return 0.0
     # names and months are capitalized: two items with the same boilerplate differ there
     ca = set(re.findall(r"\b[A-Z][a-z]{2,}\b", a or "")); cb = set(re.findall(r"\b[A-Z][a-z]{2,}\b", b or ""))
-    if len(ca ^ cb) > 1:
+    if (ca - cb) and (cb - ca) and len(ca ^ cb) > 1:  # each names someone/something the other doesn't
         return 0.0
     wa = set(re.findall(r"[a-z]{3,}", (a or "").lower())); wb = set(re.findall(r"[a-z]{3,}", (b or "").lower()))
     return len(wa & wb) / len(wa | wb) if wa and wb else 0.0
