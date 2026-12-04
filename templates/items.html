@@ -8,7 +8,8 @@
    lede="Every contract, grant, amendment and request on a Governor and Council agenda. Filter, sort by amount, and download what you find.") %}
   <div class="phead-stats">
     <div class="phead-stat"><b>{{ "{:,}".format(total) }}</b><span>{{ 'Matching items' if active else 'Agenda items' }}</span></div>
-    <div class="phead-stat"><b>{{ total_value|currency if total_value else '&mdash;'|safe }}</b><span>Dollar value</span></div>
+    {% set filtered = request.args|reject('in', ['page','sort'])|list %}
+    {% if filtered and total_value %}<div class="phead-stat"><b>{{ total_value|currency }}</b><span>Dollar value</span></div>{% endif %}
   </div>
 {% endcall %}
 {% endblock %}
@@ -67,7 +68,7 @@
 
   <div class="row-between">
     <p class="small muted" style="margin:0">
-      <b class="num" style="color:var(--ink)">{{ "{:,}".format(total) }}</b> item{{ '' if total == 1 else 's' }}{% if total_value %}, <b class="num" style="color:var(--ink)">{{ total_value|currency }}</b>{% endif %}.
+      <b class="num" style="color:var(--ink)">{{ "{:,}".format(total) }}</b> item{{ '' if total == 1 else 's' }}{% if total_value and (request.args|reject('in', ['page','sort'])|list) %}, <b class="num" style="color:var(--ink)">{{ total_value|currency }}</b>{% endif %}.
       {% if f.min %}At least {{ f.min }}.{% endif %}
     </p>
     {% if total %}<a class="btn btn-ghost btn-sm" href="/items.csv{{ '?' ~ csv_query if csv_query }}">{{ ui.icon('download') }} <span class="hide-sm">Download CSV of these results{% if total > 20000 %} (first 20,000){% endif %}</span><span class="show-sm">CSV{% if total > 20000 %}, first 20,000{% endif %}</span></a>{% endif %}
