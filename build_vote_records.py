@@ -52,7 +52,12 @@ def meeting_fingerprint(c, meeting_id):
     c.execute("""SELECT item_number, councilor_id, vote FROM councilor_vote_records WHERE meeting_id = ?""",
               (meeting_id,))
     votes = sorted(map(repr, c.fetchall()))
-    return hashlib.sha1("\n".join(acts + ["--"] + votes).encode()).hexdigest()
+    # the agenda items too: /api/votes returns one record per item, so an added or renumbered
+    # item (nightly rebuild) is a change a syncing client needs to see
+    c.execute("""SELECT item_number, COALESCE(sub_item,''), COALESCE(vendor,''), COALESCE(amount,''),
+                        COALESCE(description,'') FROM agenda_items WHERE meeting_id = ?""", (meeting_id,))
+    items = sorted(map(repr, c.fetchall()))
+    return hashlib.sha1("\n".join(acts + ["--"] + votes + ["--"] + items).encode()).hexdigest()
 
 
 def stamp_meeting(c, meeting_id, now=None):
