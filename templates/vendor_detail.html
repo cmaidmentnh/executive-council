@@ -30,8 +30,8 @@
         {% if yearly|length > 1 %}
         <div class="cols">
           {% for y in yearly %}
-          <div title="{{ y.year }}: {{ y.spending|currency if y.spending else '$0' }} across {{ y.items }} item{{ '' if y.items == 1 else 's' }}">
-            <i style="height:{{ (100 * ((y.spending if by_money else y.items) or 0) / ymax)|round(1) }}%{% if not y.items %};background:transparent{% endif %}"></i><small>{{ y.year[2:] }}</small>
+          <div title="{{ y.year }}: {{ y.spending|currency if y.spending else '$0' }} across {{ y['items'] }} item{{ '' if y['items'] == 1 else 's' }}">
+            <i style="height:{{ (100 * ((y.spending if by_money else y['items']) or 0) / ymax)|round(1) }}%{% if not y['items'] %};background:transparent{% endif %}"></i><small>{{ y.year[2:] }}</small>
           </div>
           {% endfor %}
         </div>
