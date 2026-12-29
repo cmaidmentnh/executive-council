@@ -9,13 +9,13 @@
     <div class="alert ok">If an account exists for that address, a reset link is on its way. It expires in one hour.</div>
     <p class="small" style="margin:18px 0 0"><a href="/login">Back to sign in</a></p>
     {% else %}
+    {% if error %}<div class="alert">{{ error }}</div>{% endif %}
     <p class="muted">Enter your email and we'll send a link to set a new password.</p>
     <form method="post">
       <div class="field"><label for="email">Email</label><input class="input" type="email" name="email" id="email" required autofocus autocomplete="email"></div>
-      {% if turnstile_site_key %}<div class="cf-turnstile" data-sitekey="{{ turnstile_site_key }}"></div>
-      <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>{% endif %}
-      <button type="submit" class="btn" style="width:100%;justify-content:center">Send reset link</button>
+      <button type="submit" data-human class="btn" style="width:100%;justify-content:center">Send reset link</button>
     </form>
+    <script src="/static/form-check.js" data-key="{{ turnstile_site_key }}"></script>
     <p class="small" style="margin:18px 0 0"><a href="/login">Back to sign in</a></p>
     {% endif %}
   </div></div>

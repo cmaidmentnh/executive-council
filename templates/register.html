@@ -11,10 +11,9 @@
       <div class="field"><label for="email">Email</label><input class="input" type="email" name="email" id="email" required autofocus autocomplete="email"></div>
       <div class="field"><label for="password">Password (8 or more characters)</label><input class="input" type="password" name="password" id="password" required minlength="8" autocomplete="new-password"></div>
       <div class="field"><label for="confirm">Confirm password</label><input class="input" type="password" name="confirm" id="confirm" required minlength="8" autocomplete="new-password"></div>
-      {% if turnstile_site_key %}<div class="cf-turnstile" data-sitekey="{{ turnstile_site_key }}"></div>
-      <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>{% endif %}
-      <button type="submit" class="btn btn-gold" style="width:100%;justify-content:center">Create account</button>
+      <button type="submit" data-human class="btn btn-gold" style="width:100%;justify-content:center">Create account</button>
     </form>
+    <script src="/static/form-check.js" data-key="{{ turnstile_site_key }}"></script>
     <p class="small muted" style="margin:18px 0 0">We'll send a link to confirm your address. Alerts start once you click it, and every alert has a one-click unsubscribe.</p>
     <p class="small muted" style="margin:6px 0 0">Already signed up? <a href="/login">Sign in</a>. Prefer a feed reader? <a href="/data">Use RSS</a>.</p>
   </div></div>

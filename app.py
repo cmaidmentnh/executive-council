@@ -10,6 +10,7 @@ import secrets
 from datetime import datetime, timedelta
 from functools import wraps
 from flask import Flask, render_template, request, jsonify, abort, Response, session, redirect, url_for, flash
+import form_guard
 from werkzeug.security import generate_password_hash, check_password_hash
 import csv
 import io
@@ -2073,7 +2074,6 @@ def _send_email(to, subject, html, text):
 SITE_URL = "https://executivecouncilnh.com"
 
 TURNSTILE_SITE_KEY = os.environ.get('TURNSTILE_SITE_KEY', '')
-TURNSTILE_SECRET_KEY = os.environ.get('TURNSTILE_SECRET_KEY', '')
 
 
 @app.context_processor
@@ -2081,22 +2081,10 @@ def inject_turnstile():
     return {'turnstile_site_key': TURNSTILE_SITE_KEY}
 
 
-def turnstile_ok():
-    """Verify the Cloudflare Turnstile token on forms that send email (signup, password reset).
+def form_refused(form):
+    """Why a form that sends email (signup, password reset) may not go ahead, or None.
     Bots were using /register to send our verification email to strangers (777 fake signups, Nov 2026)."""
-    if not TURNSTILE_SECRET_KEY:
-        return True
-    import json, urllib.parse, urllib.request
-    token = request.form.get('cf-turnstile-response', '')
-    if not token:
-        return False
-    data = urllib.parse.urlencode({'secret': TURNSTILE_SECRET_KEY, 'response': token,
-                                   'remoteip': request.headers.get('CF-Connecting-IP', request.remote_addr)}).encode()
-    try:
-        with urllib.request.urlopen('https://challenges.cloudflare.com/turnstile/v0/siteverify', data, timeout=10) as r:
-            return bool(json.load(r).get('success'))
-    except Exception:
-        return False
+    return form_guard.check(request.form, form)
 
 
 @app.route('/register', methods=['GET', 'POST'])
@@ -2109,8 +2097,9 @@ def register():
         email = request.form.get('email', '').strip().lower()
         password = request.form.get('password', '')
         confirm = request.form.get('confirm', '')
-        if not turnstile_ok():
-            error = 'Verification failed. Please try again.'
+        refused = form_refused('register')
+        if refused:
+            error = refused
         elif not email or '@' not in email:
             error = 'Valid email required.'
         elif len(password) < 8:
@@ -2228,9 +2217,12 @@ def forgot_password():
     sent = False
     if request.method == 'POST':
         email = request.form.get('email', '').strip().lower()
+        refused = form_refused('forgot')
+        if refused:
+            return render_template('forgot.html', sent=False, error=refused)
         db = get_db()
         user = db.execute("SELECT id FROM users WHERE email = ? AND is_active = 1", (email,)).fetchone()
-        if user and turnstile_ok():
+        if user:
             token = secrets.token_urlsafe(32)
             expires = (datetime.now().replace(microsecond=0) + timedelta(hours=1)).isoformat()
             db.execute("UPDATE users SET reset_token = ?, reset_token_expires = ? WHERE id = ?",
