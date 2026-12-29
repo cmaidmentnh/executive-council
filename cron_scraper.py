@@ -440,8 +440,16 @@ def download_and_upload_pdfs(meeting_id, meeting_date, meeting_url, conn):
 
 
 def alert_chris(problem):
-    """Email Chris when the scraper can't reach SoS, so a block never goes unnoticed for weeks again."""
+    """Say when the scraper can't reach SoS, so a block never goes unnoticed for weeks again. It goes to the alert
+    desk, where Claude looks before Chris does; the email to Chris is only for when the desk can't take it."""
     log.error(problem)
+    try:
+        import subprocess
+        if subprocess.run(["/usr/bin/python3", "/opt/signal-alert-relay/desk.py", "report", "--source", "G&C Tracker",
+                           "--key", "unit:138.197.20.97:ec-scraper.service", problem[:2500]], timeout=60).returncode == 0:
+            return
+    except (OSError, subprocess.SubprocessError) as e:
+        log.error(f"The alert desk did not take it: {e}")
     try:
         import boto3
         hint = ("SOS_PROXY is set, so the tunnel from Chris's Mac (launchd com.maidment.sos-tunnel) "
